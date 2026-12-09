@@ -833,6 +833,12 @@ def main():
             print(f"[skip] {uid8} global realm 不适用 CN 任务")
             stats["skip"] += 1
             continue
+        # 企业席位账号不吃个人活动体系（上游 10001「企业账号不支持该操作」）：跳过。
+        if tc.auth_is_enterprise(auth):
+            uid8 = (auth.get("uid") or "")[:8] or "?"
+            print(f"[skip] {uid8} enterprise 账号不适用个人活动")
+            stats["skip"] += 1
+            continue
         try:
             if a.lottery_only:
                 lottery_account(auth, a, stats)

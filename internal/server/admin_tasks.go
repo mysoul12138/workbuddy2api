@@ -30,7 +30,8 @@ import (
 type TaskRunner interface {
 	RunCheckinNow()
 	RunActivityNow()
-	RunKeepaliveNow()
+	// RunKeepaliveNow 可变参数 = 只刷指定 uid（空 = 全池）。
+	RunKeepaliveNow(uids ...string)
 	RunTravelNow()
 	RunSchoolNow()
 	RunCatNow()
@@ -50,7 +51,7 @@ type adminTaskState struct {
 // taskRunners 把白名单任务名映射到触发函数。Tasks 未注入时返回 nil，
 // handler 据此回 503 而不是静默 404——「配置开了但没接线」是运维应当看见的信号，
 // 静默 404 会让它误判成「路由写错了」而白查一轮。
-func (h *Handler) taskRunners() map[string]func() {
+func (h *Handler) taskRunners(keepaliveUIDs []string) map[string]func() {
 	t := h.cfg.Tasks
 	if t == nil {
 		return nil
@@ -58,18 +59,35 @@ func (h *Handler) taskRunners() map[string]func() {
 	return map[string]func(){
 		"checkin":   t.RunCheckinNow,
 		"activity":  t.RunActivityNow,
-		"keepalive": t.RunKeepaliveNow,
+		"keepalive": func() { t.RunKeepaliveNow(keepaliveUIDs...) },
 		"travel":    t.RunTravelNow,
 		"school":    t.RunSchoolNow,
 		"cat":       t.RunCatNow,
 	}
 }
 
-// adminTaskRun 手动触发一个排程任务：POST /admin/tasks/{name}/run。
+// parseUIDFilter 解析 ?uids=a,b（逗号分隔，去空白去空项）。空输入返回 nil = 不过滤，
+// 让「不带参数」保持历史语义（全池）。
+func parseUIDFilter(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, u := range strings.Split(raw, ",") {
+		if u = strings.TrimSpace(u); u != "" {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// adminTaskRun 手动触发一个排程任务：POST /admin/tasks/{name}/run[?uids=a,b]。
+// uids 只对 keepalive 有意义：采样时只想动一两个号，不该被迫全池轮换 RT。
 // 受理成功回 202 + {"task":"...","status":"started"}。
 func (h *Handler) adminTaskRun(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.PathValue("name"))
-	runners := h.taskRunners()
+	runners := h.taskRunners(parseUIDFilter(r.URL.Query().Get("uids")))
 	if runners == nil {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "unavailable", "task runner not wired")
 		return

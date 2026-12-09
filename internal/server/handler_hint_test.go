@@ -376,7 +376,8 @@ func TestCachedModelsSnapshotZeroUpstreamCalls(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(imgBody11133)))
 
-	// 单账号 MaxRotate=3：11133 属 ErrClient 会轮转打满（behavior 恒 400）——
+	// 单账号 MaxRotate=3：11133 首命中后无号可换，末端映射为 400 model_param_invalid
+	//（不是 503 no_healthy_account，见 issue #39 与 model_param_invalid_test.go）——
 	// 但 FetchModels 一次都不该打（model.json /console 路径不同 endpoint；此断言
 	// 用 URL 过滤不适用 fake，改为验证 hint 退中性）。
 	var e hintEnvelope

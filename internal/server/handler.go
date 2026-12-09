@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"workbuddy2api/internal/auth"
@@ -23,12 +24,28 @@ import (
 	"workbuddy2api/internal/upstream"
 )
 
+// AuthKey 一条鉴权密钥及其可见的**业务分组**（由 cmd/server 从 config 展开注入）。
+//
+// Groups 为空 = 不限分组：主密钥（config.api_key）与未配置分组的密钥都是这个语义，
+// 选号时不做分组过滤（= 改动前行为）。非空时，只有 auth 文件里打了同组标签的账号
+// 参与该密钥的选号（见 auth.Auth.MatchesGroups）。
+type AuthKey struct {
+	Key    string
+	Name   string
+	Groups []string
+}
+
 // Config handler 依赖。
 type Config struct {
-	Pool      *pool.Pool
-	Upstream  *upstream.Client
-	APIKey    string // 空 = 不鉴权
-	MaxRotate int    // 单请求最多换号次数，默认 3
+	Pool     *pool.Pool
+	Upstream *upstream.Client
+	APIKey   string // 空 = 不鉴权；单密钥语义，AuthKeys 非空时以 AuthKeys 为准
+	// AuthKeys 鉴权密钥表（主密钥 + 分组密钥）。为空时回落 APIKey 单密钥语义。
+	//
+	// 鉴权时**遍历全表且不在命中处短路**（见 matchAuthKey）：多密钥下"命中即 break"
+	// 会让总耗时随匹配位置变化，等于把"某密钥是否存在、排第几"透给探测者。
+	AuthKeys  []AuthKey
+	MaxRotate int // 单请求最多换号次数，默认 3
 	// Session 会话粘性路由器（可选；nil = 关闭粘性，纯 Pick 轮换）。
 	Session *session.Router
 	// StickyCount 返回当前粘性会话绑定数（供 /status）；nil 时报告 0。
@@ -37,6 +54,9 @@ type Config struct {
 	RedisMode    string
 	SoftCooldown time.Duration // 429/限流文案软冷却基数，默认 600s（连续触发指数退避，封顶 soft_rate_max）
 	RefreshSkew  time.Duration // token 提前刷新窗口，默认 10m
+	// RiskHold 命中 11140 后的「风控连坐暂停」时长（config pool.risk_hold，默认 30m；
+	// 0 = 关闭 = 旧行为：禁用该号后继续换号）。见 pool/risk_hold.go。
+	RiskHold time.Duration
 
 	// PromptMode "passthrough"（默认，透传客户端原始 system）/ "custom"（网关替换）。
 	PromptMode string
@@ -52,6 +72,19 @@ type Config struct {
 	// AdminEnabled 运维管理端点开关（config admin.enabled，默认 false）。
 	// 关闭时 /admin/* 一律 404（而非 403——不向外暴露"这里存在管理面"）。
 	AdminEnabled bool
+
+	// CheckinHistory 签到历史存储（checkin_history.go）：每次全量签到的逐账号结果
+	// 由 cmd/server 在 scheduler 回调里落盘，这里只读回放给 GET /v1/checkin/history。
+	// nil = 未接线（测试形态），端点仍可用但 records 恒为空。
+	CheckinHistory *CheckinHistoryStore
+
+	// CheckinSchedule 只读排程快照 + 下一个自动签到时点（由 *scheduler.Scheduler 实现）。
+	//
+	// 走接口而非直接 import scheduler：server 已被 scheduler 间接依赖链上的
+	// cmd/server 组装，反向 import 会成环；且「下一个时点」必须由**唯一实现方**
+	// 计算——排程带确定性 jitter 派生，前端自己复刻迟早漂移（见 checkin_history.go）。
+	// nil = 未接线，响应里 enabled=false / hours=[] / 无 next_fire_at。
+	CheckinSchedule CheckinScheduleProvider
 
 	// MetricsEnabled Prometheus 指标端点开关（config metrics.enabled，默认 false）。
 	// 关闭时 /metrics 不注册（同 AdminEnabled 的条件注册理由：不向未鉴权探测暴露
@@ -74,6 +107,54 @@ type Config struct {
 	// <=0 = 关闭该闸（不限），行为与引入前逐字一致。计数按 CST 自然日重置、
 	// 进程内不落盘（见 budget.go）。
 	BudgetLimit float64
+
+	// TaskLedger 任务执行台账的只读视图（/status 的 task_ledger 段 + /metrics 的
+	// 任务指标）。nil = 未接线，此时两处都不含任务维度——与 Pool/Upstream 的
+	// 接线风格一致，测试可注入假台账。
+	//
+	// 用窄接口而非直接依赖 internal/scheduler：server 包不反向 import scheduler
+	// （理由见 admin_tasks.go 的 TaskRunner 注释）。台账的数据结构与存储放在
+	// internal/taskledger，两个包都只依赖它，不产生环。
+	TaskLedger TaskLedgerReader
+
+	// CheckinFn 手动触发一次全量签到（POST /v1/checkin），返回报告。
+	//
+	// ★ 必须在网关**进程内**执行 ★ 号池的 credits 只由 scheduler.CheckinAll 写入
+	// （SetCreditsDetailed）；改用外部 CLI（deploy/signin）签到虽然上游确实签到了，
+	// 但**不会**更新网关内存里的额度 —— 这正是「签到成功、控制台积分却不刷新」的
+	// 成因。故这里要求的是一个能直接跑 CheckinAll 的回调，而不是去 exec 一个 CLI。
+	//
+	// busy=true 表示已有一次签到正在跑（scheduler.ErrBusy：手动入口与定时撞车），
+	// 调用方应回 429 提示稍后再试。nil = 未接线（如测试），端点回 501。
+	CheckinFn func() (report CheckinReport, busy bool, err error)
+}
+
+// CheckinResult 单账号签到结果（POST /v1/checkin 返回体的 results 元素）。
+type CheckinResult struct {
+	UID      string `json:"uid"`
+	Nickname string `json:"nickname,omitempty"`
+	Realm    string `json:"realm,omitempty"`
+	// Status ok（签到成功）/ already（上游判定今天已签，幂等）/ fail / skipped。
+	Status string `json:"status"`
+	// Credits 签到后的余额；仅余额查询成功时非 nil。
+	// ★ global 账号也走这条路 ★ 它们跳过签到（无签到体系），但余额查询是号池
+	// 「剩余积分」的唯一数据源，故仍会出现在 results 里。
+	Credits *int64 `json:"credits,omitempty"`
+	// Detail 失败/跳过原因（成功与「已签到」不填）。
+	Detail string `json:"detail,omitempty"`
+}
+
+// CheckinReport 一次全量签到的报告。
+type CheckinReport struct {
+	// Enabled 排程是否启用（schedule.checkin_enabled）；false 时手动入口仍可用。
+	Enabled bool            `json:"enabled"`
+	Hours   []int           `json:"hours"` // 自动签到时点（本地小时）
+	Total   int             `json:"total"`
+	OK      int             `json:"ok"`
+	Already int             `json:"already"`
+	Fail    int             `json:"fail"`
+	Skipped int             `json:"skipped"`
+	Results []CheckinResult `json:"results"`
 }
 
 // notFoundCooldown 上游 404 的固定短冷却时长。
@@ -118,6 +199,11 @@ type Handler struct {
 	// budget 当日积分预算闸（budget.go）。恒非 nil（NewHandler 构造）；
 	// 仅当直接手搓 &Handler{} 时才为 nil，此时 admit/add 都是直通。
 	budget *dailyBudget
+
+	// lastCheckinUnix 上次手动签到**完成**时刻（unix 秒）。给 POST /v1/checkin 加一个
+	// 短冷却：一次签到会对每个账号打 2~3 次上游（refresh / daily-checkin / balance），
+	// 被脚本连点会成倍放大上游压力（含住宅代理出口的 WAF 风险）。进程内状态、重启清零。
+	lastCheckinUnix atomic.Int64
 }
 
 // NewHandler 构建 handler。
@@ -145,6 +231,19 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /v1/stats", h.withAuth(h.stats))
 	h.mux.HandleFunc("POST /v1/stats/reset", h.withAuth(h.statsReset))
+	// 手动签到入口（POST /v1/checkin）。**不**挂在 admin.enabled 闸下：签到是
+	// 幂等的余额刷新（不改变账号可用性），与 /admin/accounts/* 的 disable/revive
+	// 不同量级，和 /v1/stats/reset 同类；且控制台要开箱可用，不该要求先开管理面。
+	// 仍需 api_key（withAuth）+ 30s 冷却，防脚本连点放大上游压力。
+	h.mux.HandleFunc("POST /v1/checkin", h.withAuth(h.checkin))
+	// 签到历史只读回放（GET /v1/checkin/history）：控制台据此画「今天签到了吗 /
+	// 还有多久自动签」——数据源是落盘的 data/checkin.json，不触发任何上游请求。
+	//
+	// ★ 不挂 admin.enabled 闸、但要过 withOps ★
+	// 挂 admin 闸会让功能在现状（admin.enabled=false）下直接 404 不可用；而历史里
+	// 含**全部账号的昵称与 UID**，属运维信息，不能开给发给外部调用方的分组密钥。
+	// withAuth + withOps = 「主密钥可用 / 分组密钥 403」，两头都不牺牲。
+	h.mux.HandleFunc("GET /v1/checkin/history", h.withAuth(withOps(h.checkinHistory)))
 	// 运维管理端点（默认关闭，config admin.enabled 开启后生效）。
 	// 路径用 {uid} 通配而非查询参数：uid 是账号身份，放进路径便于审计与直观。
 	// 条件注册而非 handler 内 404（设计 supplement §2.3）：未注册的路由对未鉴权
@@ -155,16 +254,28 @@ func NewHandler(cfg Config) *Handler {
 		// 四条路由都包一层审计（config admin.audit_enabled，缺省关闭时 audit 是
 		// 直通、零开销）。审计在 withAuth **之内**：未通过鉴权的探测不落盘，
 		// 免得给匿名方一个「写运维磁盘」的口子（见 admin_audit.go 的 audit 注释）。
+		//
+		// withOps 夹在 withAuth 与 audit 之间（P0-1 实施时发现的提权面）：
+		// withAuth 只认「密钥在表里」，而密钥表含 config.api_keys 里的**分组密钥**
+		// ——那是发给外部调用方的受限调用凭证。若不在管理面额外收紧，开
+		// admin.enabled 就等于把 disable/revive/refresh 开给外部用户。被 withOps
+		// 拒绝的请求**不进 audit**：否则外部用户的一次探测就能往运维磁盘写一行。
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/disable",
-			h.withAuth(h.audit("account.disable", auditPathValue("uid"), h.adminAccountDisable)))
+			h.withAuth(withOps(h.audit("account.disable", auditPathValue("uid"), h.adminAccountDisable))))
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/enable",
-			h.withAuth(h.audit("account.enable", auditPathValue("uid"), h.adminAccountEnable)))
+			h.withAuth(withOps(h.audit("account.enable", auditPathValue("uid"), h.adminAccountEnable))))
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/revive",
-			h.withAuth(h.audit("account.revive", auditPathValue("uid"), h.adminAccountRevive)))
+			h.withAuth(withOps(h.audit("account.revive", auditPathValue("uid"), h.adminAccountRevive))))
+		// 立即续期（P0-1）：对单个账号显式跑一次 token 续期，用来区分
+		// 「凭证真死了」与「账号被禁用后保活跳过了它，所以过期状态永远不消失」
+		// （RunKeepaliveNow 首句 `if st.Disabled { continue }`）。有了它，
+		// 验证一个 disabled 号还能不能救，不必再停服改 state.json。
+		h.mux.HandleFunc("POST /admin/accounts/{uid}/refresh",
+			h.withAuth(withOps(h.audit("account.refresh", auditPathValue("uid"), h.adminAccountRefresh))))
 		// 手动触发排程任务（admin_tasks.go）：错过整点窗口时人工补跑一次，
 		// 不必等下一个整点。异步受理（202），同一任务在跑时回 409。
 		h.mux.HandleFunc("POST /admin/tasks/{name}/run",
-			h.withAuth(h.audit("task.run", auditPathValue("name"), h.adminTaskRun)))
+			h.withAuth(withOps(h.audit("task.run", auditPathValue("name"), h.adminTaskRun))))
 	}
 	// Prometheus 指标端点（默认关闭，config metrics.enabled 开启后生效）。
 	// 与 admin 同用条件注册：未开启时路径不存在，未鉴权探测无法区分它与真 404。
@@ -180,18 +291,74 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r)
 }
 
+// authKeyTable 返回生效的鉴权密钥表：
+//   - AuthKeys 非空（cmd/server 已展开「主密钥 + config.api_keys」）→ 用它；
+//   - 否则回落 APIKey 单密钥（老调用方/测试直接构造 Config 的路径）；
+//   - 两者皆空 → nil，即"不鉴权部署"（现状语义）。
+func (h *Handler) authKeyTable() []AuthKey {
+	if len(h.cfg.AuthKeys) > 0 {
+		return h.cfg.AuthKeys
+	}
+	if k := strings.TrimSpace(h.cfg.APIKey); k != "" {
+		return []AuthKey{{Key: k, Name: "api_key"}}
+	}
+	return nil
+}
+
+// matchAuthKey 在密钥表里找出请求所带的 Bearer 密钥，返回命中的条目（无则 nil）。
+//
+// ★ 时序：遍历**全部**条目、命中也不提前 break ★ ConstantTimeCompare 只保证单次
+// 比较不泄漏字节；一旦"命中即 return"，比较**次数**（即总耗时）就与命中位置相关，
+// 多密钥下等于把"某密钥是否存在、排第几"透出去（单密钥时代不存在这个问题，这是
+// 引入多密钥时新生的信号面）。故用累加式记录而不是短路返回。
+//
+// 返回**副本**而非表内元素地址：调用方会把它放进 request context、随请求流转，
+// 不该与配置切片的生命周期耦合。
+func matchAuthKey(keys []AuthKey, authz string) *AuthKey {
+	if !strings.HasPrefix(authz, "Bearer ") {
+		return nil
+	}
+	provided := []byte(strings.TrimPrefix(authz, "Bearer "))
+	var hit *AuthKey
+	for i := range keys {
+		if subtle.ConstantTimeCompare(provided, []byte(keys[i].Key)) == 1 {
+			cp := keys[i]
+			// 深拷贝 Groups：结构体赋值只复制切片头，底层数组仍与配置共享 ——
+			// 调用方（或将来插进来的中间件）一旦改写就会污染全局配置。
+			if len(cp.Groups) > 0 {
+				g := make([]string, len(cp.Groups))
+				copy(g, cp.Groups)
+				cp.Groups = g
+			}
+			hit = &cp
+		}
+	}
+	return hit
+}
+
+// ctxKeyAuthKey 请求上下文键：本次请求命中的密钥条目。
+type ctxKeyAuthKey struct{}
+
+// authKeyFrom 取出上下文里命中的密钥（不鉴权部署或未经 withAuth 时为 nil）。
+// nil 的语义 = **不限分组**，调用方据此退化到改动前的选号行为。
+func authKeyFrom(ctx context.Context) *AuthKey {
+	ki, _ := ctx.Value(ctxKeyAuthKey{}).(*AuthKey)
+	return ki
+}
+
 func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if h.cfg.APIKey != "" {
-			authz := r.Header.Get("Authorization")
+		if keys := h.authKeyTable(); len(keys) > 0 {
 			// 常量时间比较（发现 7）：!= 短路时序随前缀长度变化，公网暴露下
 			// 理论上可逐字节探测 key 前缀；ConstantTimeCompare 消除该信号。
-			provided := strings.TrimPrefix(authz, "Bearer ")
-			if !strings.HasPrefix(authz, "Bearer ") ||
-				subtle.ConstantTimeCompare([]byte(provided), []byte(h.cfg.APIKey)) != 1 {
+			// 多密钥遍历的时序约束见 matchAuthKey 注释。
+			matched := matchAuthKey(keys, r.Header.Get("Authorization"))
+			if matched == nil {
 				writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
 				return
 			}
+			// 把命中的密钥（含其可见分组）带进上下文，供选号链路取用。
+			r = r.WithContext(context.WithValue(r.Context(), ctxKeyAuthKey{}, matched))
 		}
 		next(w, r)
 	}
@@ -239,9 +406,18 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	// 上限为 0 表示闸关闭（不限），此时 used 仍照常累计——运维可以先用观察模式
 	// 跑几天、看真实日耗再决定阈值，不必先开闸才知道该设多少。
 	budgetUsed, budgetLimit, budgetRejected := h.budget.snapshot()
+	// risk_hold 风控连坐暂停状态（pool.risk_hold）：active=true 时整池不派发，
+	// 运维据此判断「现在的 503 不是号坏了，而是在等风控窗口」。
+	riskUntil, riskReason := h.cfg.Pool.RiskHold()
+	riskHold := map[string]any{"active": !riskUntil.IsZero()}
+	if !riskUntil.IsZero() {
+		riskHold["until"] = riskUntil
+		riskHold["remaining_sec"] = int64(time.Until(riskUntil).Seconds())
+		riskHold["reason"] = riskReason
+	}
 	// realm_totals 按域分组的计数汇总（双 realm 并存时运维一眼看到各域可用性）：
 	// 只新增字段，既有 total/healthy/cooling/disabled/in_flight_full 汇总键不变（零回归）。
-	writeJSON(w, http.StatusOK, map[string]any{
+	body := map[string]any{
 		"accounts":       h.cfg.Pool.List(),
 		"total":          total,
 		"healthy":        healthy,
@@ -254,6 +430,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 		},
 		"sticky_sessions": sticky,
 		"redis_mode":      redisMode,
+		"risk_hold":       riskHold,
 		// cost_explore 事件与 per-model 时间戳（时间值由 encoding/json 写 RFC3339）。
 		"cost_explore": map[string]any{
 			"events_total": exploreEvents,
@@ -266,7 +443,13 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 			"rejected": budgetRejected,
 			"day":      cstDay(time.Now()),
 		},
-	})
+	}
+	// task_ledger 六类任务「最近一轮」的结果 + 当日失败重试状态（task_ledger.go）。
+	// 未接线时不写该键（而非写 null）：老部署与测试的响应体形状保持不变。
+	if tl := h.taskLedgerStatus(); tl != nil {
+		body["task_ledger"] = tl
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 // countsMapFrom 把 CountsDetailed 五元组编码为 /status realm_totals 的字段对象。
@@ -316,6 +499,38 @@ func fmtCreditsPrefix(raw string) string {
 		return ""
 	}
 	return "[" + s + " credit]"
+}
+
+// addListingCompat 补上第三方模型目录客户端要读的能力字段（issue #156：Magpie）。
+//
+// 它们不看我们自己的 supports_images / reasoning_supported_efforts，只看
+// `modalities.input` 里有没有 "image"、以及 `supported_reasoning_levels` 里每项的
+// `effort`。我们的字段是既有约定（面板与别的客户端在用），所以这里**只增不改**：
+// 两边同时输出，谁都能读。模型 ID 上的 cn:/global: 前缀保持不变 —— 它区分版本，
+// 不能为了目录兜底而抹掉。
+func addListingCompat(entry map[string]any) map[string]any {
+	if entry["supports_images"] == true {
+		entry["modalities"] = map[string]any{"input": []string{"text", "image"}}
+	}
+	var efforts []string
+	switch raw := entry["reasoning_supported_efforts"].(type) {
+	case []string:
+		efforts = raw
+	case []any:
+		for _, v := range raw {
+			if s, ok := v.(string); ok {
+				efforts = append(efforts, s)
+			}
+		}
+	}
+	if len(efforts) > 0 {
+		levels := make([]map[string]any, 0, len(efforts))
+		for _, e := range efforts {
+			levels = append(levels, map[string]any{"effort": e})
+		}
+		entry["supported_reasoning_levels"] = levels
+	}
+	return entry
 }
 
 // applyModelInfoFields 把上游模型对象全字段（ModelInfo）按「空值省略」写出规则
@@ -406,6 +621,7 @@ func (h *Handler) modelList() []map[string]any {
 				entry["reasoning_default_effort"] = def
 			}
 		}
+		addListingCompat(entry)
 		out = append(out, entry)
 	}
 	// global 模型名单：仅 GlobalEnabled=true 时列出（逃生门）。
@@ -449,6 +665,7 @@ func (h *Handler) modelList() []map[string]any {
 					entry["reasoning_default_effort"] = def
 				}
 			}
+			addListingCompat(entry)
 			out = append(out, entry)
 		}
 	}
@@ -526,12 +743,46 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 		dynamicModelsCache.Unlock()
 		return nil
 	}
+	// 企业席位账号的 /v3/config 是另一份视图：同一 token 带 X-Enterprise-Id 才返回
+	// 企业目录（多 glm-5.3-flashx / glm-5.2-aicc / kimi-k3-2 / kimi-k3.1-pro-highspeed
+	// / minimax-m3-pay 五款）；上面的 PickExcludingForRealm 是任取 CN 号，通常命中
+	// 个人号，这五款就永远进不了 /v1/models。这里再拿企业号探一次做并集——只加不减，
+	// 个人视图独有的 11 款（balanced-model / hy4-preview-* / wb-lite 等）照样保留。
+	// 企业号不存在或探测失败只打 WARN，不影响本次目录（个人视图仍可用）。
+	if ent := h.cfg.Pool.PickEnterpriseForRealm("cn"); ent != nil && ent.UID != acct.UID {
+		entInfos, eerr := h.cfg.Upstream.FetchModels(ent)
+		if eerr != nil {
+			log.Printf("WARN: [server] enterprise catalog probe failed (models list keeps personal view): %v", eerr)
+		} else if len(entInfos) > 0 {
+			infos = mergeModelInfos(infos, entInfos)
+		}
+	}
 	dynamicModelsCache.Lock()
 	dynamicModelsCache.ids = infos
 	dynamicModelsCache.fetched = time.Now()
 	dynamicModelsCache.lastFail = time.Time{} // 成功则清空负缓存
 	dynamicModelsCache.Unlock()
 	return infos
+}
+
+// mergeModelInfos 按 ID 合并两份模型目录：primary 优先，重复 ID 只留第一条。
+//
+// 供「个人视图 + 企业视图」并集使用。两份目录是并列视图（企业多 flashx 等 5 款、
+// 个人多 balanced-model / hy4-preview-* / wb-lite 等 11 款），任何一份都不包含另一份，
+// 所以不能拿企业视图直接覆盖个人视图。
+func mergeModelInfos(primary, extra []upstream.ModelInfo) []upstream.ModelInfo {
+	seen := make(map[string]bool, len(primary)+len(extra))
+	out := make([]upstream.ModelInfo, 0, len(primary)+len(extra))
+	for _, list := range [][]upstream.ModelInfo{primary, extra} {
+		for _, mi := range list {
+			if mi.ID == "" || seen[mi.ID] {
+				continue
+			}
+			seen[mi.ID] = true
+			out = append(out, mi)
+		}
+	}
+	return out
 }
 
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -680,8 +931,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 是服务端指令，走本网关的客户端不属于该形态）。此处**轮转循环外**生成一次，
 	// 循环内每次出站原样复用 → 换号/重试/降级全部同 ID，后台不再碎片化（此前网关
 	// 一个都不发，上游按 HTTP 请求逐条记账，同一对话几十上百个 RequestID）。
-	//   - conversationID：body 提取（透传客户端原值，缺省空串——不伪造，见
-	//     ResolveConversationID；官方后台不校验一致，空会话则不建立聚合键）；
+	//   - conversationID：body 提取（透传客户端原值）；缺省时在下方用轮级聚合键
+	//     ConversationHeaderID 兜底出站 X-Conversation-ID（上游渠道校验要求该头恒在；
+	//     兜底值只进出站头、不进 prompt_cache_key 会话段，缓存键仍按客户端原值——
+	//     轮级键逐轮变化不会打碎前缀缓存）；
 	//   - conversationRequestID：入站 X-Conversation-Request-ID 透传优先（客户端已
 	//     有自己的对话轮 ID 则以客户端为准）。派生分两态：
 	//     * turnKey 非空（有末条 user 消息）→ 带会话键客户端走 TurnRequestID(
@@ -709,22 +962,47 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 无会话键也无轮级键：请求级随机（轮转内捕获一次即共享）。
 		chatMeta.ConversationRequestID = session.TurnRequestID("")
 	}
+	// 上游渠道校验要求出站 X-Conversation-ID 恒在（逐账号直连实测：只要头在场即通过，
+	// 不校验会话存在性；缺头则返回 400 code=11-128 "conversation id missing"）。客户端
+	// 没带 conversationId 时，用上面已算好的轮级聚合键兜底——同轮内重试/换号/降级复用
+	// 同一会话 ID，与 ConversationRequestID 的聚合语义对齐（#170 统一轮级）。
+	// 只写 ConversationHeaderID 而不覆盖 ConversationID：后者仍是 prompt_cache_key
+	// 会话段的哈希源，保持无会话键客户端的「每账号恒键」前缀缓存命中率不被打碎。
+	if chatMeta.ConversationID == "" {
+		chatMeta.ConversationHeaderID = chatMeta.ConversationRequestID
+	}
 	chatMeta.TraceID = r.Header.Get("X-Trace-ID")
+
+	// 本次请求密钥的**可见业务分组**（nil = 不限分组：主密钥 / 未配置 api_keys）。
+	// 鉴权已在 withAuth 完成并把命中的密钥条目注入 context；此处只取值。
+	// ★ 选号链路的每一处都必须带上它 ★（普通轮换、全冷却兜底、粘性命中），
+	// 漏掉任何一处就是一个隔离缺口，而且缺口只在特定时序下才暴露。
+	var keyGroups []string
+	if ki := authKeyFrom(r.Context()); ki != nil {
+		keyGroups = ki.Groups
+	}
+
+	// 11133（ErrModelParamInvalid）命中计数：单轮请求内跨账号累计。首次命中仍换号
+	// （实测有换号后同 body 成功的案例），连续两个账号都命中才判 body 决定性拒绝、
+	// 立即 400 透传原文（治理 issue #39 的 503 语义 + 请求放大）。
+	paramInvalidHits := 0
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth
 		if stickyUID != "" {
-			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
+			// 粘性命中同样受分组约束：绑定号若属于其他密钥的分组，返回 nil → 解绑重分配。
+			acct = h.cfg.Pool.PickByUIDForModelGroups(stickyUID, bareModel, keyGroups)
 			if acct == nil || (realm != "" && acct.Realm() != realm) {
-				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑。
+				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）、realm 不符，
+				// 或不在本次密钥的可见分组内 → 解绑。
 				unbindSticky()
 			}
 		}
 		if acct == nil {
-			// 模型感知 + realm 感知选号：模型非空时启用 6004 模型级冷却豁免
-			// （healthyForModel），realm 谓词过滤跨域账号。
-			acct = h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
+			// 模型感知 + realm 感知 + 分组感知选号：模型非空时启用 6004 模型级冷却
+			// 豁免（healthyForModel），realm 谓词过滤跨域账号，groups 谓词过滤跨组账号。
+			acct = h.cfg.Pool.PickExcludingForRealmGroups(tried, bareModel, realm, keyGroups)
 		}
 		if acct == nil {
 			st.status = http.StatusServiceUnavailable
@@ -753,6 +1031,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
+				h.cfg.Pool.NoteRefreshFail(acct.UID, err) // P0-1 续期观测台账（只记录，不判罚）
 				lastErr = err
 				var ue *upstream.Error
 				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
@@ -768,7 +1047,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
-			acct.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
+			h.cfg.Pool.NoteRefreshOK(acct.UID) // P0-1：续期成功，留证（与失败分支对称）
+			acct.BackfillRealm()               // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
 			if err := acct.SaveAtomic(); err != nil {
 				// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
 				log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
@@ -874,6 +1154,27 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					h.hintOf(upstream.ErrImageInvalid, string(respBody), bareModel, reqHasImage, uerr))
 				st.status = http.StatusBadRequest
 				return
+			}
+			// 11133 参数被模型供应商拒绝：与 11115/图片无效不同，它**未必与账号无关**
+			// ——实测 2026-10-22 16:18 首个账号（echo-7s）回 11133、换到 AAmysoul 后
+			// 同 body 直接 200。所以首次命中照常换号；但同一个请求连续两个账号都撞
+			// 11133，就视为 body 决定性拒绝，立即 400 透传上游原文终止——不再演变成
+			// 末端 503 no_healthy_account（客户端按 5xx 无限重试），也把坏 body 的
+			// 上游放大从 MaxRotate 次压到 2 次（issue #39）。
+			if kind == upstream.ErrModelParamInvalid {
+				paramInvalidHits++
+				if paramInvalidHits >= 2 {
+					h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+					fail(acct.UID)
+					msg := string(respBody)
+					if strings.TrimSpace(msg) == "" {
+						msg = "request parameters were rejected by the upstream model provider"
+					}
+					writeOpenAIErrorHint(w, http.StatusBadRequest, "model_param_invalid", msg,
+						h.hintOf(upstream.ErrModelParamInvalid, string(respBody), bareModel, reqHasImage, uerr))
+					st.status = http.StatusBadRequest
+					return
+				}
 			}
 			// lastErr 携带完整 body（uerr.Msg 在 upstream 侧截断 200 字符，透传语义
 			// 5755fe3 要求原文全量）+ Kind/RetryAfter（末端映射与冷却时长共用）。
@@ -1005,6 +1306,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusTooManyRequests
 			code = "rate_limit_exceeded"
 			msg = "rate limited: all accounts are cooling down, please wait a moment and try again"
+		case upstream.ErrModelParamInvalid:
+			// 单账号池 / 轮转名额用尽时命中 11133：这不是「池不可用」，是请求参数被
+			// 上游模型供应商拒绝。回 400 + 上游原文（message 由下方统一覆盖成 ue.Msg），
+			// 客户端才不会按 5xx 语义无限重试（issue #39）。
+			status = http.StatusBadRequest
+			code = "model_param_invalid"
 		case upstream.ErrWafBlock:
 			if h.wafIP.active() {
 				// IP 级拦截措辞（fail-fast 终止路径）：空 body 时给出明确可读文案——
@@ -1153,6 +1460,11 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 大小写不敏感（与 Classify 的 marker 匹配同口径）。
 		if strings.Contains(strings.ToLower(body), "request illegal") {
 			h.cfg.Pool.Disable(uid, "account banned by upstream (11140 request illegal), re-login required")
+			// 风控连坐暂停：11140 是设备/客户端级标记，不是单号问题。禁掉这个号后
+			// **不再换号继续打**（下一轮选号因暂停返回 nil → 末端错误透传上游原文）。
+			// 依据社区复盘：一次任务里连着换号打同一设备，7 个号全被封。
+			// 这一笔若在暂停生效前已经过了选号，就靠这里的 NoteRiskHold 让后续轮次停手。
+			h.cfg.Pool.NoteRiskHold(h.cfg.RiskHold, "11140 request illegal (风控连坐暂停)")
 			return
 		}
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, h.cfg.SoftCooldown, "account fault (14017)")
@@ -1171,6 +1483,10 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 	case upstream.ErrImageInvalid:
 		// 图片格式/数据无效：请求的问题不是账号的问题（同一 body 换任何号都会
 		// 得到相同解析错误）。零动作，chatCompletions 已 fail-fast 透传。
+	case upstream.ErrModelParamInvalid:
+		// 11133 参数被模型供应商拒绝：请求级错误，零动作（不冷却/不熔断/不 NoteError、
+		// 不喂连败）。首命中由 chatCompletions 换号重试，连续两个账号命中即 400
+		// 透传原文终止；单账号池走到末端映射也回 400（见 chatCompletions 末端 switch）。
 	case upstream.ErrBadParams:
 		// 请求体解析失败（400 + Unmarshal chat params failed / 11101）：发给上游的 body
 		// 有问题（网关截断已由 413 消灭，剩余为客户端畸形 JSON）。换了账号照样 400，

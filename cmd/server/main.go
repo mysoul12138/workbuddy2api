@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"net/http"
@@ -22,6 +23,73 @@ import (
 	"workbuddy2api/internal/upstream"
 )
 
+// checkinReportFn 把 scheduler 的**进程内**签到接到 HTTP 入口（POST /v1/checkin）。
+//
+// ★ 直接调 CheckinAll，而不是 exec deploy/signin ★ 号池的 credits 只由 CheckinAll
+// 这条路径写入（SetCreditsDetailed）；外部 CLI 虽然能签到成功，但那是另一个进程，
+// 网关内存里的额度不会更新，控制台照样显示旧值 —— 这正是 2026-09-22 用户报的
+// 「额度没刷新」。详见 internal/server/checkin.go。
+func checkinReportFn(sch *scheduler.Scheduler, p *pool.Pool, cfg *Config) func() (server.CheckinReport, bool, error) {
+	return func() (server.CheckinReport, bool, error) {
+		outcomes, err := sch.CheckinAll()
+		if errors.Is(err, scheduler.ErrBusy) {
+			// 手动入口与定时撞车：不是错误，交给 handler 回 429 busy。
+			return server.CheckinReport{}, true, nil
+		}
+		if err != nil {
+			return server.CheckinReport{}, false, err
+		}
+		// realm 由号池现查（CheckinOutcome 本身不带 realm，免得 scheduler 与 pool
+		// 两处各存一份口径）；查不到留空，前端按「—」显示。
+		return buildCheckinReport(outcomes, realmOfFn(p),
+			cfg.Schedule.CheckinEnabled, cfg.Schedule.CheckinHours), false, nil
+	}
+}
+
+// realmOfFn 返回「按 uid 现查 realm」的闭包。手动回执与签到历史落盘共用它，
+// 保证两条路径的 realm 归属永远一致。
+func realmOfFn(p *pool.Pool) func(string) string {
+	return func(uid string) string {
+		if a := p.AuthByUID(uid); a != nil {
+			return a.Realm()
+		}
+		return ""
+	}
+}
+
+// buildCheckinReport 把 scheduler 的结果映射成 HTTP 响应体（纯函数，便于单测：
+// 计数与 realm 归属错了不会报错，只会让面板显示错，必须锁住）。
+func buildCheckinReport(outcomes []scheduler.CheckinOutcome, realmOf func(string) string,
+	enabled bool, hours []int) server.CheckinReport {
+	rep := server.CheckinReport{
+		Enabled: enabled,
+		Hours:   hours,
+		Total:   len(outcomes),
+		Results: make([]server.CheckinResult, 0, len(outcomes)),
+	}
+	for _, o := range outcomes {
+		rep.Results = append(rep.Results, server.CheckinResult{
+			UID:      o.UID,
+			Nickname: o.Nickname,
+			Realm:    realmOf(o.UID),
+			Status:   string(o.Status),
+			Credits:  o.Credits,
+			Detail:   o.Detail,
+		})
+		switch o.Status {
+		case scheduler.CheckinOK:
+			rep.OK++
+		case scheduler.CheckinAlready:
+			rep.Already++
+		case scheduler.CheckinFail:
+			rep.Fail++
+		case scheduler.CheckinSkipped:
+			rep.Skipped++
+		}
+	}
+	return rep
+}
+
 // modelJSONPath 由 state.json 路径推导 model.json 路径（同目录同名换缀）：
 // 两者同为数据目录持久化物（Docker ./data volume），配套而非各自配置。
 // state 路径为空（纯内存测试形态）→ 空 = 禁用 model.json 落盘（内存 + 种子仍可用）。
@@ -30,6 +98,16 @@ func modelJSONPath(stateFile string) string {
 		return ""
 	}
 	return filepath.Join(filepath.Dir(stateFile), "model.json")
+}
+
+// checkinJSONPath 由 state.json 路径推导 checkin.json 路径（同目录同名换缀）：
+// 签到历史与 state.json 同为数据目录持久化物（Docker ./data volume），配套而非各自配置。
+// 空 state 路径（纯内存测试形态）→ 空 = 禁用落盘（历史仅存内存）。
+func checkinJSONPath(stateFile string) string {
+	if stateFile == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(stateFile), "checkin.json")
 }
 
 func main() {
@@ -84,6 +162,9 @@ func main() {
 	p.SetMaxInFlight(cfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(cfg.Pool.MaxInFlightGlobal) // global 域在途分档（WAF 403 修复 P1-1，默认 2）
 	p.SetSoftRateMax(cfg.SoftRateMaxDur)               // 软冷却指数退避封顶（soft_rate_max，默认 2h）
+	// 积分耗尽后的冷却时长（cooldown.credit_exhausted，issue #78）：0 = 保持
+	// 「硬冷却到次日 04:00」旧行为；配了就只退出这一小段再回候选池。
+	p.SetCreditExhausted(cfg.CreditExhaustedDur)
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
 
@@ -139,12 +220,29 @@ func main() {
 	// 用量归属头（X-Product/X-IDE-*）+ 客户端 IP 透传开关（见 ChatHeaders / handler）。
 	up.ClientName = cfg.Upstream.ClientName
 	up.PassthroughIP = cfg.Upstream.PassthroughIP
+	// chat 设备头开关（upstream.chat_device_headers）：默认 false = 对话请求不带
+	// X-Machine-ID / X-Session-ID（对齐官方抓包，见 headers.go ChatHeaders 注释）。
+	up.ChatDeviceHeaders = cfg.Upstream.ChatDeviceHeaders
 	// global realm 双域路由（config global 段）：base 空回落内置默认 https://www.workbuddy.ai；
 	// GlobalEnabled 与 auth 包开关一致（双保险第二道闸在 upstream.globalOn）。
 	up.ChatBaseGlobal = cfg.Global.ChatBase
 	up.BillingBaseGlobal = cfg.Global.BillingBase
 	up.GlobalEnabled = cfg.Global.Enabled
 
+	// 签到历史落盘（GET /v1/checkin/history 的数据源）。此前签到结果只活在
+	// POST /v1/checkin 的 HTTP 响应里——刷新页面即失忆，自动 9/21 那趟更是完全
+	// 看不到（日志只有一行聚合计数，成功路径不打日志）。文件缺失 = 还没有历史
+	// （不报错）；解析失败改名留证再从空开始，绝不静默覆盖。
+	checkinStore := server.NewCheckinHistoryStore(checkinJSONPath(cfg.StateFile))
+	checkinStore.Load()
+
+	// scheduleSeed 部署私有盐：让 random_delay_minutes 的每日随机时刻在重启后稳定、
+	// 且不同部署错开（上游用 APIKey 或 AuthDir 兜底——两者都已具备、无需新增熵源；
+	// 绝不出现在日志里）。
+	scheduleSeed := cfg.APIKey
+	if scheduleSeed == "" {
+		scheduleSeed = cfg.AuthDir
+	}
 	sch := scheduler.New(scheduler.Config{
 		Pool:                p,
 		Upstream:            up,
@@ -157,13 +255,36 @@ func main() {
 		ActivityReportCount: cfg.Schedule.ActivityReportCount,
 		// 触发时刻抖动窗口（schedule.jitter_minutes，0 = 精确整点 = 旧行为）。
 		JitterMinutes:      cfg.Schedule.JitterMinutes,
+		// 实例盐（schedule.jitter_salt，缺省空 = 与引入前逐字一致）。
+		JitterSalt: cfg.Schedule.JitterSalt,
+		// 账号间随机抖动 + 档位小时摊开（schedule.account_delay_* / random_delay_minutes）。
+		AccountDelayMinSeconds: cfg.Schedule.AccountDelayMinSeconds,
+		AccountDelayMaxSeconds: cfg.Schedule.AccountDelayMaxSeconds,
+		KeepaliveRefreshWithinDays: cfg.Schedule.KeepaliveRefreshWithinDays,
+		KeepaliveMinIntervalHours:  cfg.Schedule.KeepaliveMinIntervalHours,
+		KeepaliveJitterMinutes:     cfg.Schedule.KeepaliveJitterMinutes,
+		RandomDelayMinutes:     cfg.Schedule.RandomDelayMinutes,
+		RandomDelaySeed:        scheduleSeed,
 		ExpiringSoonWindow: cfg.ExpiringSoonDur, // 快过期积分优先消耗（issue:积分过期）
-		CheckinDisabled:    !cfg.Schedule.CheckinEnabled,
-		TravelDisabled:     !cfg.Schedule.TravelEnabled,
-		ActivityDisabled:   !cfg.Schedule.ActivityEnabled,
-		KeepaliveDisabled:  !cfg.Schedule.KeepaliveEnabled,
-		SchoolDisabled:     !cfg.Schedule.SchoolEnabled,
-		CatDisabled:        !cfg.Schedule.CatEnabled,
+		// 任务执行台账与当日失败重试（schedule.ledger_file / retry_*）。
+		// 重试默认关闭（RetryDelayMinutes=0），台账恒在（纯内存，除非给了落盘路径）。
+		LedgerFile:        cfg.Schedule.LedgerFile,
+		RetryDelayMinutes: cfg.Schedule.RetryDelayMinutes,
+		RetryMaxPerDay:    cfg.Schedule.RetryMaxPerDay,
+		CheckinDisabled:   !cfg.Schedule.CheckinEnabled,
+		TravelDisabled:    !cfg.Schedule.TravelEnabled,
+		ActivityDisabled:  !cfg.Schedule.ActivityEnabled,
+		KeepaliveDisabled: !cfg.Schedule.KeepaliveEnabled,
+		SchoolDisabled:    !cfg.Schedule.SchoolEnabled,
+		CatDisabled:       !cfg.Schedule.CatEnabled,
+		// 签到结束即落盘：手动入口与定时排程都走 CheckinAll，挂钩一处两条路径全覆盖。
+		// 映射成 HTTP 口径复用 buildCheckinReport —— 保证「即时回执」与「历史回放」
+		// 永远是同一份数据，不会出现两套计数口径。
+		OnCheckinDone: func(outcomes []scheduler.CheckinOutcome, started, finished time.Time) {
+			checkinStore.Append(
+				buildCheckinReport(outcomes, realmOfFn(p), cfg.Schedule.CheckinEnabled, cfg.Schedule.CheckinHours),
+				started, finished)
+		},
 	})
 	switch {
 	case !cfg.Schedule.CheckinEnabled:
@@ -202,6 +323,21 @@ func main() {
 		log.Printf("排程抖动已启用：各任务触发时刻在名义整点后 0-%d 分钟内确定性偏移（schedule.jitter_minutes）",
 			cfg.Schedule.JitterMinutes)
 	}
+	// 任务执行台账与当日失败重试（schedule.ledger_file / retry_*）。
+	// 台账恒在（内存），落盘与否取决于 ledger_file；重试默认关闭。
+	if cfg.Schedule.LedgerFile != "" {
+		log.Printf("任务执行台账已落盘：%s（每类任务一轮执行后覆写，重启后仍可对账；实时视图见 /status 的 task_ledger）",
+			cfg.Schedule.LedgerFile)
+	} else {
+		log.Printf("任务执行台账仅在内存（schedule.ledger_file 为空，重启后只剩新跑过的记录）")
+	}
+	if cfg.Schedule.RetryDelayMinutes > 0 && cfg.Schedule.RetryMaxPerDay > 0 {
+		log.Printf("当日失败重试已启用：某类任务一轮「全灭」（有失败且无任何账号做成）后 %d 分钟补跑，每类每日最多 %d 次（schedule.retry_delay_minutes / retry_max_per_day）",
+			cfg.Schedule.RetryDelayMinutes, cfg.Schedule.RetryMaxPerDay)
+	} else {
+		log.Printf("当日失败重试已关闭（schedule.retry_delay_minutes=%d retry_max_per_day=%d；全灭只记 WARN 与台账，不自动补跑）",
+			cfg.Schedule.RetryDelayMinutes, cfg.Schedule.RetryMaxPerDay)
+	}
 
 	// 管理操作审计（config admin.audit_enabled，默认关闭）：把 /admin 下每个动作
 	// 追加一行 JSONL 到磁盘。构造期做可写性预检并 fail-fast——路径不可写是审计最
@@ -227,11 +363,14 @@ func main() {
 		Pool:         p,
 		Upstream:     up,
 		APIKey:       cfg.APIKey,
+		AuthKeys:     buildAuthKeys(cfg),
 		Session:      sessRouter,
 		StickyCount:  sessCount,
 		RedisMode:    redisMode,
 		SoftCooldown: cfg.SoftRateDur,
-		PromptMode:   cfg.Prompt.Mode,
+		// 风控连坐暂停时长（pool.risk_hold，默认 30m；0 = 关闭 = 旧行为）。
+		RiskHold:   cfg.RiskHoldDur,
+		PromptMode: cfg.Prompt.Mode,
 		PromptText:   cfg.PromptText,
 		// global realm 开关（handler 侧第三道闸：modelList 据此决定是否列 global 名单）。
 		GlobalEnabled: cfg.Global.Enabled,
@@ -247,6 +386,17 @@ func main() {
 		Audit: auditLog,
 		// 当日积分预算上限（budget.daily_credit_limit，0 = 关闭该闸）。
 		BudgetLimit: cfg.Budget.DailyCreditLimit,
+		// 任务执行台账只读视图（/status 的 task_ledger 段 + /metrics 的任务指标）。
+		// 与 Tasks 同款：*taskledger.Store 结构上即满足 server 侧的窄接口，
+		// server 包不必反向 import scheduler。
+		TaskLedger: sch.Ledger(),
+		// 手动签到入口（POST /v1/checkin）。★ 走进程内 CheckinAll ★ 外部 CLI
+		// 签到不会更新网关内存额度（见 internal/server/checkin.go 顶部注释）。
+		CheckinFn: checkinReportFn(sch, p, cfg),
+		// 签到历史（GET /v1/checkin/history）与排程快照（下一个自动签到时点，
+		// 含 jitter 派生）。*scheduler.Scheduler 同时实现 CheckinScheduleProvider。
+		CheckinHistory:  checkinStore,
+		CheckinSchedule: sch,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

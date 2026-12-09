@@ -15,6 +15,7 @@ data/
 /login.exe
 /credit.exe
 /wb2api.exe
+/workbuddy2api.exe
 /signin_bin.exe
 
 # Config with secrets (use config.example.json)
@@ -23,6 +24,10 @@ config.json
 # Build artifacts
 *.tmp
 __pycache__/
+.build/
+
+# 本地二进制备份（如 credit.exe.bak_0922）：本机留档用，不进仓库
+*.bak_*
 
 # 运行时产物（API Key / 进程号 / 日志 / 工具草稿目录）
 # 为什么显式列 .apikey：它不是 config.json 的别名，而是 login.sh 等工具单独落盘的密钥文件，

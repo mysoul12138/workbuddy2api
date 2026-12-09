@@ -44,6 +44,12 @@ func TestClassify(t *testing.T) {
 		{400, `Illegal API invocation from an unapproved channel`, ErrContentBlocked},
 		{400, `{"code":11128,"msg":"blocked by security policy"}`, ErrContentBlocked},
 		{400, `unapproved channel`, ErrContentBlocked},
+		// 11148 tool-call sequence mismatch is request-scoped, including nested/quoted code fields.
+		{400, "{\"code\":11148,\"msg\":\"tool calls and tool results do not match\"}", ErrToolCallMismatch},
+		{400, "{\"error\":{\"data\":{\"code\":\"11148\",\"message\":\"invalid tool history\"}}}", ErrToolCallMismatch},
+		{400, "tool_call_sequence_broken", ErrToolCallMismatch},
+		{400, "{\"requestId\":\"11148\",\"msg\":\"bad request\"}", ErrClient},
+		{500, "{\"code\":11148,\"msg\":\"tool calls and tool results do not match\"}", ErrServer},
 		// 通用 4xx（非审核文案）：仍判 ErrClient，只换号不罚。
 		{400, `bad request`, ErrClient},
 		// ErrBadParams：请求体解析失败（HTTP 400 + Unmarshal chat params failed / code 11101）。
@@ -63,7 +69,7 @@ func TestClassify(t *testing.T) {
 		{400, `{"code": "11135", "msg": "image rejected"}`, ErrImageInvalid},
 		{400, `{"error": {"code": 11135, "message": "image rejected"}}`, ErrImageInvalid},
 		// 其他 code 不得被 11135 口径误伤（防过宽）。
-		{400, `{"code": 11133, "msg": "other business error"}`, ErrClient},
+		{400, `{"code": 11133, "msg": "other business error"}`, ErrModelParamInvalid},
 		{200, `quota exceeded`, ErrHardCredit},
 		// 账号级授权/配额故障（与 429 一起纳入轮换）：11140 request illegal = auth_forbidden
 		// 风控（需重登），14017 = quota_not_activated（试用未激活，需完成 register）。修复前

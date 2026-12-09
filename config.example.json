@@ -20,8 +20,12 @@
       10
     ],
     "keepalive_hours": [
+      10,
       22
     ],
+    "keepalive_refresh_within_days": 3,
+    "keepalive_min_interval_hours": 20,
+    "keepalive_jitter_minutes": 15,
     "school_hours": [
       12
     ],
@@ -34,7 +38,13 @@
     "keepalive_enabled": true,
     "school_enabled": true,
     "cat_enabled": true,
-    "jitter_minutes": 0
+    "jitter_minutes": 0,
+    "jitter_salt": "",
+    "ledger_file": "",
+    "retry_delay_minutes": 0,
+    "retry_max_per_day": 1,
+    "account_delay_min_seconds": 2,
+    "account_delay_max_seconds": 5
   },
   "admin": {
     "enabled": false,
@@ -77,7 +87,8 @@
     "device_token": "",
     "device_token_file": "",
     "client_name": "WorkBuddy",
-    "passthrough_ip": false
+    "passthrough_ip": false,
+    "chat_device_headers": false
   },
   "features": {
     "sanitize_blacklist_fingerprints": true
@@ -102,7 +113,8 @@
     "idle_weight_per_hour": 0.5,
     "idle_weight_max": 5.0,
     "expiring_soon": "168h",
-    "cost_explore_interval": "30m"
+    "cost_explore_interval": "30m",
+    "risk_hold": "30m"
   },
   "session_sticky": {
     "enabled": true,

@@ -24,20 +24,22 @@ import (
 type ErrKind int
 
 const (
-	ErrNone           ErrKind = iota // 成功
-	ErrHardCredit                    // 余额不足（402 或 body 关键词）→ 长冷却
-	ErrSoftRate                      // 429 软限流 → 短冷却
-	ErrSessionDead                   // 401 + 12153 offline session 失效 → 禁用
-	ErrNotFound                      // 404 上游偶发 → 短冷却，不累计错误计数（防雪崩）
-	ErrServer                        // 5xx 上游故障
-	ErrContentBlocked                // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
-	ErrBadParams                     // 请求体解析失败（400 + Unmarshal chat params failed / 11101）→ 不罚账号，仍轮转
-	ErrAccountFault                  // 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）→ 冷却轮换，不无限重试
-	ErrModelBlocked                  // 11102「该后端无此模型」→ (账号,模型) 负缓存避让，切模型/切账号
-	ErrWafBlock                      // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避（WAF 403 修复 P0-1）
-	ErrPromptTooLong                 // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
-	ErrImageInvalid                  // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
-	ErrClient                        // 其他 4xx / 业务错误
+	ErrNone             ErrKind = iota // 成功
+	ErrHardCredit                      // 余额不足（402 或 body 关键词）→ 长冷却
+	ErrSoftRate                        // 429 软限流 → 短冷却
+	ErrSessionDead                     // 401 + 12153 offline session 失效 → 禁用
+	ErrNotFound                        // 404 上游偶发 → 短冷却，不累计错误计数（防雪崩）
+	ErrServer                          // 5xx 上游故障
+	ErrContentBlocked                  // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
+	ErrBadParams                       // 请求体解析失败（400 + Unmarshal chat params failed / 11101）→ 不罚账号，仍轮转
+	ErrAccountFault                    // 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）→ 冷却轮换，不无限重试
+	ErrModelBlocked                    // 11102「该后端无此模型」→ (账号,模型) 负缓存避让，切模型/切账号
+	ErrWafBlock                        // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避（WAF 403 修复 P0-1）
+	ErrPromptTooLong                   // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
+	ErrImageInvalid                    // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
+	ErrModelParamInvalid               // 11133「参数被模型供应商拒绝」（缺/空 messages、模型不支持图片、参数形态与该模型不符）→ 请求级错误：不罚号；首个账号命中仍换号一次（实测存在换号可救的案例），连续两个账号命中即 400 透传原文终止
+	ErrClient                          // 其他 4xx / 业务错误
+	ErrToolCallMismatch                // 11148 工具调用/结果历史错配 → 请求级错误：不罚号、不轮转
 )
 
 func (k ErrKind) String() string {
@@ -66,6 +68,10 @@ func (k ErrKind) String() string {
 		return "prompt_too_long"
 	case ErrImageInvalid:
 		return "image_invalid"
+	case ErrModelParamInvalid:
+		return "model_param_invalid"
+	case ErrToolCallMismatch:
+		return "tool_call_mismatch"
 	case ErrClient:
 		return "client"
 	default:
@@ -534,6 +540,12 @@ func ParseRateReset(body string) (time.Time, bool) {
 //     带业务信封的 403 已被上方各层捕获（11140 request illegal →
 //     ErrAccountFault 禁用语义不变），走不到本层。
 //  11. 内容策略/参数错误/其他 4xx —— 通用兜底。
+func isToolCallMismatch(lower string) bool {
+	return strings.Contains(lower, "tool calls and tool results do not match") ||
+		strings.Contains(lower, "tool_call_sequence_broken") ||
+		codeMarker(lower, "11148")
+}
+
 func Classify(status int, body string) ErrKind {
 	// 11102「该后端无此模型」须最先判：它是「模型在后端不存在」的确定性答复，语义比
 	// 计费/限流都更具体——若不先判，msg 里的 "service info not found" 虽不含余额词、
@@ -605,6 +617,10 @@ func Classify(status int, body string) ErrKind {
 	if status == http.StatusBadRequest && (invalidImageRule.hit(body, lower) || codeMarker(lower, "11135")) {
 		return ErrImageInvalid
 	}
+	// 11148 is deterministic for this request body, so switching accounts cannot fix it.
+	if status == http.StatusBadRequest && isToolCallMismatch(lower) {
+		return ErrToolCallMismatch
+	}
 	// 内容策略拦截（HTTP 400 + 审核文案）：判在通用 ErrClient 之前。
 	// 这是误报信号，不罚账号，由网关降级重试处理（见 handler.applyErrorPolicy）。
 	// 请求体解析失败（HTTP 400 + Unmarshal chat params failed / code 11101）：
@@ -613,6 +629,17 @@ func Classify(status int, body string) ErrKind {
 	// 归 ErrBadParams：不冷却/不熔断/不计错，但**仍然轮转**（不同账号可能有不同的
 	// 模型权限，值得再试一次）。
 	if status >= 400 {
+		// 11133「参数被模型供应商拒绝」单独分类，必须早于内容策略/参数错误/通用
+		// 4xx 兜底：落 ErrClient 会被轮转全池、末端报成 503 no_healthy_account
+		// （客户端按 5xx 语义无限重试）——issue #39。
+		// 注意**分类不等于禁止换号**：实测存在「首个账号 11133、换号后同 body 200」
+		// 的案例（2026-10-22 16:18 echo-7s→AAmysoul），故轮转决策留在 handler：
+		// 首次命中照常换号，连续两个账号命中才判 body 决定性拒绝、400 透传原文。
+		// 判定复用 hint.go 的 isModelParamInvalid（code 11133 / model_param_invalid
+		// 文案，JSON 空白容差），与 hint 层同源，不写第二份词表。
+		if status == http.StatusBadRequest && isModelParamInvalid(body) {
+			return ErrModelParamInvalid
+		}
 		if contentBlockedRule.hit(body, lower) {
 			return ErrContentBlocked
 		}
@@ -704,6 +731,13 @@ type Client struct {
 	// 由 ChatHeaders 注入（不再挂共享字段，杜绝并发串扰）。
 	PassthroughIP bool
 
+	// ChatDeviceHeaders chat 请求是否携带 X-Machine-ID / X-Session-ID（默认 false）。
+	// 官方桌面端的**对话**请求不带这两个头（社区按 5.8.4 抓包对齐：它们只用于
+	// 反馈上报与计费）。本网关的 CommonHeaders 为了全路径覆盖会注入按 uid 派生的
+	// 恒定设备号；chat 沿用等于给上游一个稳定的「网关特征」（真实设备不会有这种
+	// 恒定派生值）。true = 还原旧行为。
+	ChatDeviceHeaders bool
+
 	ChatBaseCN    string
 	BillingBaseCN string
 
@@ -716,6 +750,12 @@ type Client struct {
 	// false 即显式逃生门：即使用户 auth 写了 realm=global 也**不**路由到 global base——
 	// chatBase/billingBase 返回 CN base，路径也走 CN（双保险，与 auth.Realm() 的开关闸呼应）。
 	GlobalEnabled bool
+
+	// refreshMu / refreshFlights 按账号串行化 refresh（single-flight），
+	// 定义与用法见 refresh_flight.go。加锁的理由是上游 refreshToken 一次性轮换：
+	// 同一账号并发刷新会把同一个 RT 送两遍，第二条被判重放 → 12153 整条链作废。
+	refreshMu      sync.Mutex
+	refreshFlights map[string]*refreshFlight
 }
 
 // New 生产默认值。Transport 由 newTransport() 集中构造（连接层加固：禁 h2 /
@@ -897,6 +937,24 @@ func (c *Client) checkinMeterPaths(a *auth.Auth) []string {
 // doJSON 发请求并解信封；HTTP 非 2xx 或业务 code != 0 时返回带 body 片段的 *Error。
 // body 读失败（连接中断/空闲掐流/截断）返回普通错误（非 *Error）——半截 body 不进
 // Classify，不参与账号惩罚（传输层故障不该喂熔断误罚号）。
+// authHint 从上游响应头里摘出「这个 token 为什么不认」的可读证据。
+//
+// 为什么必须有它：会话被吊销时上游（APISIX 3.9.x）回的是 HTTP 401 + 一张通用
+// HTML 错误页，正文一个特征词都没有——只看 body 永远分不清「过期 / 被吊销 /
+// 代理拦截」，日志会把排查方向带偏（社区 workbuddy-shift #56 就因此把吊销报成了
+// 梯子问题，直到 v0.7.4 改成读这个头）。真正的原因写在响应头里，实测：
+//   WWW-Authenticate: Bearer realm="copilot", error="invalid_token",
+//                     error_description="Session has been revoked, please login again"
+// X-Request-ID 一并记下，便于和上游工单/社区样本对齐。没有该头时返回空串，
+// 正常业务错误（500/429/11140…）不会被这层噪声淹没。
+func authHint(h http.Header) string {
+	w := strings.TrimSpace(h.Get("WWW-Authenticate"))
+	if w == "" {
+		return ""
+	}
+	return fmt.Sprintf(" wwauth=%q reqid=%s", truncate(w, 160), strings.TrimSpace(h.Get("X-Request-ID")))
+}
+
 func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -909,7 +967,9 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		// authHint 追加在 Msg 尾部：refresh / billing / 目录这类 doJSON 路径的 401
+		// 原本只有一坨 HTML 正文，分不清是「会话被吊销」还是「代理拦截」。
+		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200) + authHint(resp.Header)}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -944,7 +1004,9 @@ const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
 //     独占 a.mu，阻塞同账号的 SaveAtomic / 其他刷新（issue:持锁 120s I/O）。
 //   - 写回前重新校验快照一致性：若锁外期间另一 goroutine 已完成刷新（refreshToken
 //     已变），本次结果直接采用（新 token 已生效），不再重复写回。
-func (c *Client) RefreshToken(a *auth.Auth) error {
+// refreshTokenOnce 真正做「一次」refresh（无 single-flight、无磁盘回读）；
+// 生产路径一律走 refresh_flight.go 的 RefreshToken 包装。
+func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 	// 第 1 段（锁内）：读快照。
 	a.Lock()
 	rtSnapshot := a.RefreshToken
@@ -983,10 +1045,11 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 		return err
 	}
 	var tok struct {
-		AccessToken  string `json:"accessToken"`
-		RefreshToken string `json:"refreshToken"`
-		ExpiresIn    int64  `json:"expiresIn"`
-		Domain       string `json:"domain"`
+		AccessToken      string `json:"accessToken"`
+		RefreshToken     string `json:"refreshToken"`
+		ExpiresIn        int64  `json:"expiresIn"`
+		RefreshExpiresIn int64  `json:"refreshExpiresIn"`
+		Domain           string `json:"domain"`
 	}
 	if err := json.Unmarshal(data, &tok); err != nil || tok.AccessToken == "" {
 		return fmt.Errorf("refresh_failed: no accessToken in response — re-login required")
@@ -1022,6 +1085,20 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 	if tok.ExpiresIn > 0 && time.Duration(tok.ExpiresIn)*time.Second < refreshTokenExpiresInMax {
 		a.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
 	}
+	// refreshExpiresIn：**RT 自己的寿命**（CN 实测 2592000 = 30 天，AT 是 28 天）。
+	// 这里只记录与落盘，不改变刷新时机——该不该刷由 scheduler 判（AT/RT 哪个先到
+	// 都算临期）。缺省/超量级按未知处理：不写 0，让落盘保持「没有这个键」。
+	rtIn := int64(0)
+	if tok.RefreshExpiresIn > 0 && time.Duration(tok.RefreshExpiresIn)*time.Second < refreshTokenExpiresInMax {
+		a.RefreshExpiresAt = time.Now().Add(time.Duration(tok.RefreshExpiresIn) * time.Second).Unix()
+		rtIn = tok.RefreshExpiresIn
+	}
+	// 记录本次刷新时刻：保活的「距上次刷新约 24h」判据靠它（官方客户端同一套语义）。
+	a.LastRefreshAt = time.Now().Unix()
+	// 观测点：上游一旦调整 token 寿命（实测 CN 当前 expiresIn=28 天 / refreshExpiresIn=30 天），这行是唯一
+	// 能看见变化的地方。只打数值，不打任何 token 片段。
+	log.Printf("refresh ok %s: expiresIn=%ds refreshExpiresIn=%ds rtExpAt=%d",
+		logfmt.Label(a.UID, a.Nickname), tok.ExpiresIn, rtIn, a.RefreshExpiresAt)
 	return nil
 }
 
@@ -1100,8 +1177,8 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
 			}
 			kind := Classify(resp.StatusCode, string(raw))
-			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
+			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s url=%s body=%s%s",
+				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, path, truncate(string(raw), 200), authHint(resp.Header))
 			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链；billing 层的
 			// 404 fallback 独立存在，语义不受影响）。
 			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析，P1-2）：
@@ -1354,6 +1431,9 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 		return nil, err
 	}
 	c.CommonHeaders(req, a) // 复用共享请求头（Origin/Referer/UA/Accept/Content-Type）
+	// 企业席位账号：补 X-Enterprise-Id / X-Tenant-Id，否则目录按个人视图返回
+	//（企业视图多 glm-5.3-flashx 等 5 款，见 injectEnterpriseHeaders 注释）。
+	c.injectEnterpriseHeaders(req, a)
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -1434,6 +1514,9 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
 	// CommonHeaders 三段式 CLI UA 实测可通过 /v3/config 的 UA 门禁
 	// （Bearer + web UA → 400 code 12403，见 global-models-missing.md）。
 	c.CommonHeaders(req, a)
+	// 企业席位账号：这一路的差异是「整份目录换视图」，不带头只能拿到个人视图
+	//（缺 glm-5.3-flashx / glm-5.2-aicc / kimi-k3-2 等），见 injectEnterpriseHeaders。
+	c.injectEnterpriseHeaders(req, a)
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -1519,6 +1602,15 @@ const packageEndLayout = "2006-01-02 15:04:05"
 // 含 remain 钳 [0,size] 与 used 修正；A/B 口径在 remain 维度实测一致，此改动消除
 // 双份逻辑漂移——旧中间 switch 只钳负值，上游脏数据 CycleRemain>Size 时会高估）。
 func (c *Client) UserResourceDetailed(a *auth.Auth, soon time.Duration) (remain int64, buckets CreditBuckets, err error) {
+	// 企业席位账号（account.enterpriseId 非空）不吃积分包模型：个人积分接口对它们
+	// 恒返回 0 套餐，真实额度在月度配额接口。取数失败则回落下面原有链路，不阻断签到。
+	if a.EnterpriseID != "" {
+		if er, eerr := c.EnterpriseRemain(a); eerr == nil {
+			return er, CreditBuckets{Stable: er}, nil
+		} else {
+			log.Printf("WARN: [upstream] enterprise usage 查询失败，回落个人积分: uid=%s err=%v", a.UID, eerr)
+		}
+	}
 	now := time.Now()
 	resp, err := c.getUserResourceBody(a)
 	if err != nil {
@@ -1604,6 +1696,15 @@ func (c *Client) getUserResourceBody(a *auth.Auth) (*userResourceResp, error) {
 //
 // realm 感知继承 getUserResourceBody（billingMeterPaths）。
 func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs int, err error) {
+	// 企业席位账号的额度是「月度配额」而非积分包：limitNum 为总额度、credit 为已用；
+	// 不限额（limitNum = -1）时 size 原样透出 -1，供 cmd/credit 判读。
+	if a.EnterpriseID != "" {
+		if q, eerr := c.EnterpriseQuota(a); eerr == nil {
+			return q.Remain(), q.Used, q.Limit, 1, nil
+		} else {
+			log.Printf("WARN: [upstream] enterprise usage 查询失败，回落个人积分: uid=%s err=%v", a.UID, eerr)
+		}
+	}
 	resp, err := c.getUserResourceBody(a)
 	if err != nil {
 		return 0, 0, 0, 0, err

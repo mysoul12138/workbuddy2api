@@ -94,18 +94,33 @@ func TestCommonHeadersEmptyUIDSkipsInjection(t *testing.T) {
 	}
 }
 
-// TestChatHeadersCarriesMachineSessionID ChatHeaders 走 CommonHeaders 之上叠加 →
-// 两头天然继承（chat/billing/refresh 全覆盖路径的回归锚点）。
+// TestChatHeadersCarriesMachineSessionID 设备头在 chat 路径上的口径（2026-12-08 变更）：
+//   - 默认（ChatDeviceHeaders=false）：chat **不发** X-Machine-ID / X-Session-ID ——
+//     官方对话请求不带这两个头（社区按 5.8.4 抓包对齐），沿用恒定派生值等于给上游
+//     一处稳定的网关特征；billing/refresh 仍照常携带（它们不经 ChatHeaders）。
+//   - 显式开 ChatDeviceHeaders=true：还原旧行为，两头都在（回退开关的回归锚点）。
 func TestChatHeadersCarriesMachineSessionID(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u9"}
+
+	// 默认：chat 不带设备头
 	req := mustRequest(t)
 	c := &Client{}
 	c.ChatHeaders(req, a, "", ChatMeta{})
+	if got := req.Header.Get("X-Machine-ID"); got != "" {
+		t.Errorf("X-Machine-ID = %q, want empty（chat 默认不发设备头）", got)
+	}
+	if got := req.Header.Get("X-Session-ID"); got != "" {
+		t.Errorf("X-Session-ID = %q, want empty（chat 默认不发设备头）", got)
+	}
 
-	if got := req.Header.Get("X-Machine-ID"); got != deriveAccountStableID("u9", "machine") {
+	// 显式开启：还原旧行为
+	req2 := mustRequest(t)
+	c2 := &Client{ChatDeviceHeaders: true}
+	c2.ChatHeaders(req2, a, "", ChatMeta{})
+	if got := req2.Header.Get("X-Machine-ID"); got != deriveAccountStableID("u9", "machine") {
 		t.Errorf("X-Machine-ID = %q, want deriveAccountStableID(u9, machine)", got)
 	}
-	if got := req.Header.Get("X-Session-ID"); got != deriveAccountStableID("u9", "session") {
+	if got := req2.Header.Get("X-Session-ID"); got != deriveAccountStableID("u9", "session") {
 		t.Errorf("X-Session-ID = %q, want deriveAccountStableID(u9, session)", got)
 	}
 }

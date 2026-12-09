@@ -14,11 +14,11 @@ import (
 
 const (
 	// defaultClientVersion 出站 WorkBuddy 客户端版本段（UA 的 `WorkBuddy/<ver>` 与
-	// 白名单头组的 X-IDE-Version）。对齐官方 WorkBuddy Desktop 分发包版本
-	// （/tmp/wb-ua-fp/step1-fingerprint.md §1.2：WORKBUDDY_CLIENT_VERSION = 桌面端
-	// package.json version，5.5.4 分发包即 5.5.4）。config upstream.client_version
-	// 可覆盖（空 = 内置默认）。
-	defaultClientVersion = "5.5.4"
+	// 白名单头组的 X-IDE-Version）。取官方 WorkBuddy Desktop 分发包版本：
+	// 2026-12-09 从本机安装的 WorkBuddy.app（CFBundleShortVersionString）读到
+	// **5.12.3**；此前内置的 5.5.4 已落后 7 个小版本，一个长期停在旧版本的客户端
+	// 本身就是可识别特征。config upstream.client_version 可覆盖（空 = 内置默认）。
+	defaultClientVersion = "5.12.3"
 	// defaultCliVersion 出站 UA 中 `CLI/<ver>` 段版本。对齐官方内置 CLI
 	// （step1 §1.4：cli/package.json publishConfig.customPackage version = 2.137.1
 	// → resolveBundledCliUserAgent() 返回 CLI/2.137.1）。config upstream.cli_version
@@ -181,6 +181,32 @@ func acceptLanguageFor(a *auth.Auth) string {
 	return "zh-CN"
 }
 
+// injectEnterpriseHeaders 企业席位账号的租户声明头（模型目录用）。
+//
+// /v3/config 与 /console/enterprises/personal/models 按这两个头切视图：同一 token
+// 不带时返回个人视图（CN 实测 61 款、没有 glm-5.3-flashx），带上才返回企业视图
+// （55 款，含 flashx / glm-5.2-aicc / kimi-k3-2 / kimi-k3.1-pro-highspeed /
+// minimax-m3-pay）。个人视图另有 balanced-model / hy4-preview-* / wb-lite 等 11 款
+// 专属条目，两份是并列视图而非子集——调用方要并集，不能只留企业视图。
+//
+// 个人账号（EnterpriseID 为空）绝不发：上游对 token 与企业头不匹配的请求直接 403。
+// 只挂目录探测路径，不进 CommonHeaders——chat 实测不带这两个头也能跑 flashx，
+// 动 chat 出站头属于无收益的面扩大。
+func (c *Client) injectEnterpriseHeaders(req *http.Request, a *auth.Auth) {
+	if a == nil || a.EnterpriseID == "" {
+		return
+	}
+	req.Header.Set("X-Enterprise-Id", a.EnterpriseID)
+	req.Header.Set("X-Tenant-Id", a.EnterpriseID)
+	// X-User-Id 必须与 X-Enterprise-Id 同时出现：实测（CN /v3/config，同一企业号）
+	// 只发 X-Enterprise-Id 时上游回 200 但 data.models=null 的空壳（服务端按企业头
+	// 路由到租户视图后拿不到「谁在看」，就返回空配置）；补上 X-User-Id 才拿到完整
+	// 企业视图。CommonHeaders 不带 X-User-Id（只有 Chat/Billing 会加），所以这里补。
+	if a.UID != "" {
+		req.Header.Set("X-User-Id", a.UID)
+	}
+}
+
 // injectCodeBuddyRequest 在 req 注入 X-CodeBuddy-Request: 1。
 // billing 域未走 CommonHeaders，单独注入保证全出站覆盖。
 func (c *Client) injectCodeBuddyRequest(req *http.Request) {
@@ -207,7 +233,8 @@ func (c *Client) injectGlobalChatHeaders(req *http.Request, a *auth.Auth) {
 // 复用同值；TraceID 透传入站值（空 = 回落 conversationRequestID）。
 // messageID（消息级，每条独立）由 ChatHeaders 内部生成，无需外部可见。
 type ChatMeta struct {
-	ConversationID        string // X-Conversation-ID：body 提取的入站值，空则不发（透传优先，不伪造）
+	ConversationID        string // X-Conversation-ID：body 提取的入站值，非空时优先（透传客户端原值）
+	ConversationHeaderID  string // X-Conversation-ID 出站兜底：客户端没给 conversationId 时由 handler 合成（上游渠道校验要求该头恒在）；仅进出站头，不进 prompt_cache_key 会话段
 	ConversationRequestID string // X-Conversation-Request-ID / X-Root-Request-ID：聚合主键，必发
 	TraceID               string // X-Trace-ID：入站透传值，空则回落 conversationRequestID
 }
@@ -221,6 +248,14 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
 	c.CommonHeaders(req, a)
 	// chat 流式 Accept 覆盖 CommonHeaders 的非流式默认（D6）。
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	// chat 不带设备头（对齐官方 5.8.4 抓包）：官方对话请求没有 X-Machine-ID /
+	// X-Session-ID，它们只在反馈上报与计费请求里出现。CommonHeaders 为「全路径
+	// 覆盖风控头」注入了按 uid 派生的恒定值，chat 沿用就是一处稳定的网关特征。
+	// billing / refresh 路径不经这里，仍按账号派生照常发送。
+	if !c.ChatDeviceHeaders {
+		req.Header.Del("X-Machine-ID")
+		req.Header.Del("X-Session-ID")
+	}
 	// AccessToken 加锁快照：keepalive 定时刷新会在 a.mu 内改写它，锁外直读构成数据竞争
 	// （见 auth.AccessTokenValue 注释与 upstream.TestChatHeadersRacesRefreshToken）。
 	if at := a.AccessTokenValue(); at != "" {
@@ -268,8 +303,9 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
 
 // injectConversationHeaders 注入官方客户端会话头族（issue #35 后台聚合）。
 // 头族分四层，各司其职：
-//   - X-Conversation-ID：会话级，多轮稳定（body 的 conversationId）。空则不发——
-//     透传客户端原值优先，客户端没给就不伪造，避免误导后台建错会话。
+//   - X-Conversation-ID：会话级，多轮稳定（body 的 conversationId；客户端没给时由
+//     handler 用轮级聚合键经 ConversationHeaderID 兜底——上游渠道校验要求该头恒在，
+//     缺头会被判为非官方客户端并拒收）。两者都空（零值 meta 直调）才不发。
 //   - X-Conversation-Request-ID：**对话轮级聚合主键**，必发。一次 user send 内的
 //     所有 tool call/重试/换号/降级复用同一个 → 后台按它聚合成一条（不再碎片化）；
 //     换 user 消息即换键（#170 统一轮级，对齐官方 CLI 的 USER_PROMPT_SUBMIT 重生成
@@ -288,8 +324,14 @@ func (c *Client) injectConversationHeaders(req *http.Request, meta ChatMeta) {
 		convReqID = session.NewMessageID()
 	}
 	messageID := session.NewMessageID()
-	if meta.ConversationID != "" {
-		req.Header.Set("X-Conversation-ID", meta.ConversationID)
+	// X-Conversation-ID：客户端原值优先；缺省时用 handler 合成的兜底值（上游渠道校验
+	// 要求该头恒在，缺头会被判为非官方客户端并拒收）。两者都空（零值 meta 直调）才不发。
+	convID := meta.ConversationID
+	if convID == "" {
+		convID = meta.ConversationHeaderID
+	}
+	if convID != "" {
+		req.Header.Set("X-Conversation-ID", convID)
 	}
 	req.Header.Set("X-Conversation-Request-ID", convReqID)
 	req.Header.Set("X-Conversation-Message-ID", messageID)
@@ -307,6 +349,17 @@ func (c *Client) injectConversationHeaders(req *http.Request, meta ChatMeta) {
 	req.Header.Set("X-B3-TraceId", b3Trace)
 	req.Header.Set("X-B3-SpanId", messageID[:16])
 	req.Header.Set("X-B3-Sampled", "1")
+	// W3C / B3 全家族：官方 5.12.3 客户端的 applyTraceHeaders 每个请求都发
+	//   traceparent: 00-<32hex trace>-<16hex span>-01
+	//   b3:          <trace>-<span>-1-<parent>
+	//   X-B3-ParentSpanId: <16hex>
+	// 我们此前只发了 TraceId/SpanId/Sampled 三条，缺的这三条恰恰是最容易
+	// 被用来区分「是不是官方客户端」的部分（网关自己造不出父 span）。
+	spanID := messageID[:16]
+	parentID := messageID[16:] // messageID 恒 32 hex，后 16 位当父 span
+	req.Header.Set("X-B3-ParentSpanId", parentID)
+	req.Header.Set("traceparent", "00-"+b3Trace+"-"+spanID+"-01")
+	req.Header.Set("b3", b3Trace+"-"+spanID+"-1-"+parentID)
 }
 
 // validTraceID 判断 B3 TraceId 是否合法：16 或 32 位 hex（全新大小写均可）。
@@ -343,6 +396,11 @@ func (c *Client) attributionClientName() string {
 // 不再出现 client/agentPurpose 为空的「网关特征」。显式 ClientName="SaaS" 还原旧行为
 // （仅 X-Product="SaaS"，不设 X-IDE-*）；配其他值则四头跟随该值。
 func (c *Client) injectAttribution(req *http.Request) {
+	// 官方客户端的 CU 默认头组（5.12.3 app.asar）恒含这两条：
+	//   X-Private-Data: true（本机私有数据开关）、X-Agent-Intent: craft（对话意图）。
+	// 它们与 X-Product / X-IDE-* 同属一组，放在分支前，保证各 attribution 形态都带。
+	req.Header.Set("X-Private-Data", "true")
+	req.Header.Set("X-Agent-Intent", "craft")
 	name := c.attributionClientName()
 	if name == "SaaS" {
 		req.Header.Set("X-Product", "SaaS")

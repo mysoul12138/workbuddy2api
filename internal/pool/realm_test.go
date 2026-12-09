@@ -27,6 +27,32 @@ func realmPool(t *testing.T) *Pool {
 // realmOf 直接读账号 realm（等价 e.a.Realm()）。
 func realmOf(a *auth.Auth) string { return a.Realm() }
 
+// TestPickEnterpriseForRealm 目录探测用：只认 enterpriseId 非空的账号，且不受软冷却影响
+//（目录与 chat 配额无关），但硬停用的号必须跳过。
+func TestPickEnterpriseForRealm(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "personal", Domain: "www.codebuddy.cn"})
+	p.Add(&auth.Auth{UID: "entcn", Domain: "www.codebuddy.cn", EnterpriseID: "e-cn"})
+	p.Add(&auth.Auth{UID: "entglobal", Domain: "www.workbuddy.ai", EnterpriseID: "e-global"})
+
+	if a := p.PickEnterpriseForRealm("cn"); a == nil || a.UID != "entcn" {
+		t.Fatalf("PickEnterpriseForRealm(cn)=%v want entcn", a)
+	}
+	if a := p.PickEnterpriseForRealm("global"); a == nil || a.UID != "entglobal" {
+		t.Fatalf("PickEnterpriseForRealm(global)=%v want entglobal", a)
+	}
+	// 软冷却（限流）不影响目录探测：企业号照样能被选中。
+	p.CooldownSoftRate("entcn", 10*time.Minute, time.Time{}, "429 soft_rate")
+	if a := p.PickEnterpriseForRealm("cn"); a == nil || a.UID != "entcn" {
+		t.Errorf("软冷却期应仍可探测企业目录，got %v", a)
+	}
+	// 硬停用（disabled）必须跳过，避免用废号探目录。
+	p.Disable("entcn", "test")
+	if a := p.PickEnterpriseForRealm("cn"); a != nil {
+		t.Errorf("disabled 企业号不应被选中，got %v", a.UID)
+	}
+}
+
 func TestAvailableUIDsForRealm(t *testing.T) {
 	p := realmPool(t)
 

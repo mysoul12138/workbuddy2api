@@ -73,7 +73,8 @@ def load_auth(uid_or_file: str) -> dict:
     realm = a.get("realm") or d.get("realm") or ""
     return {"token": a["accessToken"], "domain": a.get("domain") or "",
             "uid": acc["uid"], "nick": acc.get("nickname", ""),
-            "file": os.path.basename(p), "realm": realm}
+            "file": os.path.basename(p), "realm": realm,
+            "enterprise": acc.get("enterpriseId", "")}
 
 
 def auth_is_global(auth: dict) -> bool:
@@ -87,6 +88,17 @@ def auth_is_global(auth: dict) -> bool:
         return True
     d = (auth.get("domain") or "").strip().lower()
     return d == "workbuddy.ai" or d.endswith(".workbuddy.ai")
+
+
+def auth_is_enterprise(auth: dict) -> bool:
+    """判定账号是否企业席位（auth 文件 account.enterpriseId 非空）。
+
+    企业席位账号不吃个人活动体系：上游对签到 / 猫猫旅行 / 活跃上报 / 开学季 /
+    夜猫子这类接口一律回 10001「企业账号不支持该操作」，额度走企业月度配额接口
+    （get-enterprise-user-usage）。脚本类任务据此跳过，避免白打上游。
+    判定口径与 Go 侧 scheduler.isEnterpriseAccount 一致。
+    """
+    return bool((auth.get("enterprise") or "").strip())
 
 
 def chat_base(auth: dict) -> str:

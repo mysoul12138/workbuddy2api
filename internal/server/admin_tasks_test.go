@@ -26,9 +26,10 @@ import (
 // ——这是验证「异步受理」与「防重入」的关键：若 handler 同步执行任务，第一次
 // POST 就会在这里死锁，测试直接超时失败。
 type fakeTaskRunner struct {
-	mu    sync.Mutex
-	calls []string
-	block chan struct{}
+	mu        sync.Mutex
+	calls     []string
+	lastUIDs  []string // 最近一次 keepalive 的 uid 过滤（验证 ?uids= 真的传下去了）
+	block     chan struct{}
 }
 
 func (f *fakeTaskRunner) note(name string) {
@@ -42,7 +43,12 @@ func (f *fakeTaskRunner) note(name string) {
 
 func (f *fakeTaskRunner) RunCheckinNow()   { f.note("checkin") }
 func (f *fakeTaskRunner) RunActivityNow()  { f.note("activity") }
-func (f *fakeTaskRunner) RunKeepaliveNow() { f.note("keepalive") }
+func (f *fakeTaskRunner) RunKeepaliveNow(uids ...string) {
+	f.note("keepalive")
+	f.mu.Lock()
+	f.lastUIDs = append([]string(nil), uids...)
+	f.mu.Unlock()
+}
 func (f *fakeTaskRunner) RunTravelNow()    { f.note("travel") }
 func (f *fakeTaskRunner) RunSchoolNow()    { f.note("school") }
 func (f *fakeTaskRunner) RunCatNow()       { f.note("cat") }

@@ -2,24 +2,50 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"workbuddy2api/internal/config"
 	"workbuddy2api/internal/prompt"
+	"workbuddy2api/internal/server"
 )
+
+// APIKeyEntry 一条**分组密钥**（config 的 api_keys 元素）。
+//
+// 语义：请求以本 Key 鉴权时，只在与 Groups 有交集的账号中选号（账号侧标签见
+// auth.Auth.Groups）。Groups 为空 = 不限分组（等价主密钥语义）。
+type APIKeyEntry struct {
+	Key    string   `json:"key"`
+	Name   string   `json:"name"`
+	Groups []string `json:"groups"`
+}
 
 // Config 顶层配置。
 type Config struct {
 	Listen    string `json:"listen"`     // ":7863"
-	APIKey    string `json:"api_key"`    // 空 = 不鉴权
+	APIKey    string `json:"api_key"`    // 空 = 不鉴权；主密钥，不限分组
 	AuthDir   string `json:"auth_dir"`   // ./auths
 	StateFile string `json:"state_file"` // ./data/state.json
+
+	// APIKeys 分组密钥表：每把密钥可绑定若干**业务分组**，请求命中该密钥时只在与
+	// 这些分组有交集的账号中选号。
+	//
+	// 与 api_key 的关系：api_key 是**主密钥**、语义不变（等价 Groups 为空 = 不限分组，
+	// 排在本表之前参与匹配）；api_keys 是**纯增量**——老部署不配这一段，行为与改动前
+	// 逐字一致（JSON 未知字段对老二进制同样是忽略）。
+	//
+	// ⚠️ 本表的密钥**不得**写入 api_keys_legacy：那张表是给 nginx 做「旧 key 改写成
+	// 当前 key」的别名表。一旦写进去，密钥在入口就被 nginx 改写成主密钥，分组身份当场
+	// 丢失，表现为"分组密钥能拿到全部账号"——隔离静默失效，且从网关日志上完全看不出来。
+	APIKeys []APIKeyEntry `json:"api_keys"`
 
 	Server struct{} `json:"server"` // 已退役段：max_body_mb 移除后无字段；旧配置该段下任意键因 JSON 未知字段而自然忽略
 
@@ -150,6 +176,13 @@ type Config struct {
 		// PassthroughIP 是否透传客户端 IP（X-Forwarded-For/X-Real-IP 首段）给上游。
 		// 缺省 false（反代安全边界：不把内网/代理 IP 暴露给上游）；true 才透传。
 		PassthroughIP bool `json:"passthrough_ip"`
+		// ChatDeviceHeaders chat 请求是否带 X-Machine-ID / X-Session-ID。
+		// 缺省 false：官方对话请求不带这两个头（社区按 5.8.4 抓包对齐的结论，
+		// 它们只用于反馈上报/计费）。CommonHeaders 为「全路径覆盖风控头」给所有
+		// 出站都注入了按 uid 派生的**恒定**设备号，chat 沿用反而是一处稳定的
+		// 「网关特征」——真机不会出现这种恒定的派生机器号。
+		// true = 还原旧行为（chat 也发这两个头）。
+		ChatDeviceHeaders bool `json:"chat_device_headers"`
 	} `json:"upstream"`
 
 	Features struct {
@@ -192,12 +225,21 @@ type Config struct {
 		// ExpiringSoon 快过期积分窗口（如 "168h"=7天）：签到查余额时，到期时间在此窗口内
 		// 的积分被标记为"快过期"，选号优先消耗（issue:积分过期）。空/0 = 禁用分桶。
 		ExpiringSoon string `json:"expiring_soon"`
+		// CreditExhausted 积分耗尽后的冷却时长（如 "10m"）。空 = 旧行为：硬冷却到次日 04:00
+		// （等签到恢复）。配了就只退出这一小段，到期回到候选池（issue #78）。
+		CreditExhausted string `json:"credit_exhausted"`
 		// CostExploreInterval costTier 条件探索窗口（issue #136 方案 a′）：tier 0
 		// 垄断层存在且 tier 1 有成员时，距上次探索 ≥ 窗口则本次 pick 生效层切
 		// tier 1-only（探索=搭车改道，零新增上游请求；成功即毕业，失败走既有
 		// 错误策略）。默认 "30m"（≤48 次/天/模型）；"0" 关停（完全回到现状行为）；
 		// 空值回落默认。
 		CostExploreInterval string `json:"cost_explore_interval"`
+		// RiskHold 风控连坐暂停时长（如 "30m"）：命中 11140「request illegal」时，
+		// 整池在该时长内**不再派发任何账号**，而不是禁用该号后换下一个号继续打。
+		// 依据社区复盘（一次任务里连打 7 个号全被封）：11140 是设备/客户端级别的
+		// 风控标记，换号继续打同一设备会沿设备指纹扩散，最后整池连坐。
+		// "0" = 关闭（回到「禁用该号 + 继续轮换」的旧行为）；空值回落默认 "30m"。
+		RiskHold string `json:"risk_hold"`
 	} `json:"pool"`
 
 	SessionSticky struct {
@@ -216,8 +258,13 @@ type Config struct {
 	SessionTTL          time.Duration `json:"-"`
 	SessionGCInterval   time.Duration `json:"-"`
 	ExpiringSoonDur     time.Duration `json:"-"`
+	// CreditExhaustedDur 解析后的积分耗尽冷却时长（issue #78）；0 = 不启用
+	// （保持「硬冷却到次日 04:00」的旧行为）。
+	CreditExhaustedDur time.Duration `json:"-"`
 	// CostExploreIntervalDur 解析后的 costTier 探索窗口（issue #136）；0 = 关停。
 	CostExploreIntervalDur time.Duration `json:"-"`
+	// RiskHoldDur 解析后的风控连坐暂停时长（pool.risk_hold）；0 = 关闭。
+	RiskHoldDur time.Duration `json:"-"`
 }
 
 // Default 默认配置。
@@ -263,6 +310,8 @@ func Default() *Config {
 	c.Pool.ExpiringSoon = "168h" // 快过期窗口默认 7 天：官方活动奖励积分多在两周内过期
 	// costTier 探索默认 30m（issue #136：垄断破除 + 搭车改道零新增请求）；"0" 关停。
 	c.Pool.CostExploreInterval = "30m"
+	// 风控连坐暂停默认 30m：11140 命中后整池静默等风控窗口过去（"0" 关闭）。
+	c.Pool.RiskHold = "30m"
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
@@ -380,6 +429,9 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_EXPIRING_SOON"); v != "" {
 		c.Pool.ExpiringSoon = v
 	}
+	if v := os.Getenv("WB2A_CREDIT_EXHAUSTED"); v != "" {
+		c.Pool.CreditExhausted = v
+	}
 	if v := os.Getenv("WB2A_ADMIN_ENABLED"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Admin.Enabled = b
@@ -396,6 +448,21 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_BUDGET_DAILY_CREDIT_LIMIT"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {
 			c.Budget.DailyCreditLimit = f
+		}
+	}
+	// 排程段的台账与当日失败重试（schedule.*）。三个键都进 env：容器部署改这一组
+	// 往往只为「补跑一次」或「把台账落到卷上」，不该逼着用户去改挂载的 config.json。
+	if v := os.Getenv("WB2A_SCHEDULE_LEDGER_FILE"); v != "" {
+		c.Schedule.LedgerFile = v
+	}
+	if v := os.Getenv("WB2A_SCHEDULE_RETRY_DELAY_MINUTES"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Schedule.RetryDelayMinutes = n
+		}
+	}
+	if v := os.Getenv("WB2A_SCHEDULE_RETRY_MAX_PER_DAY"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Schedule.RetryMaxPerDay = n
 		}
 	}
 	if v := os.Getenv("WB2A_METRICS_ENABLED"); v != "" {
@@ -504,6 +571,20 @@ func (c *Config) normalize() error {
 	if c.ExpiringSoonDur < 0 {
 		c.ExpiringSoonDur = 0 // 负值视为禁用，避免 upstream 判定窗口反转
 	}
+	// 积分耗尽后的冷却时长（issue #78）：空 = 保持「硬冷却到次日 04:00」的旧行为；
+	// 填了必须是正时长（负值会让冷却立即到期，等于没冷却 —— 与其静默放行，不如报错）。
+	if v := strings.TrimSpace(c.Pool.CreditExhausted); v == "" {
+		c.CreditExhaustedDur = 0
+	} else {
+		d, perr := time.ParseDuration(v)
+		if perr != nil {
+			return fmt.Errorf("cooldown.credit_exhausted: %w", perr)
+		}
+		if d <= 0 {
+			return fmt.Errorf("cooldown.credit_exhausted: must be a positive duration, got %q", v)
+		}
+		c.CreditExhaustedDur = d
+	}
 	// costTier 探索窗口（issue #136）：空值回落默认 30m（Default 已置；此兜底覆盖
 	// 显式 ""）；"0" 是合法值（关停，完全回到现状行为），不回落；负值钳 0 同关停
 	// （"−5m" 无合理语义）。
@@ -515,6 +596,17 @@ func (c *Config) normalize() error {
 	}
 	if c.CostExploreIntervalDur < 0 {
 		c.CostExploreIntervalDur = 0
+	}
+	// 风控连坐暂停（pool.risk_hold）：空值回落默认 30m（Default 已置，此处兜底
+	// 显式 ""）；"0" 是合法值（关闭），不回落；负值钳 0 同关闭。
+	if c.Pool.RiskHold == "" {
+		c.Pool.RiskHold = "30m"
+	}
+	if c.RiskHoldDur, err = time.ParseDuration(c.Pool.RiskHold); err != nil {
+		return fmt.Errorf("pool.risk_hold: %w", err)
+	}
+	if c.RiskHoldDur < 0 {
+		c.RiskHoldDur = 0
 	}
 	if c.Upstream.TimeoutSeconds <= 0 {
 		c.Upstream.TimeoutSeconds = 120
@@ -563,6 +655,11 @@ func (c *Config) normalize() error {
 	// 排程段归一（空数组回落默认、ActivityReportCount 归一、小时范围校验）
 	// 由 internal/config 统一实现，cmd/server 与 cmd/activity 共用同一份语义。
 	if err := c.Schedule.Normalize(); err != nil {
+		return err
+	}
+	// 分组密钥表归一并 fail-fast（空密钥 / 非法组名 / 密钥重复）。放在最后：它要用
+	// 主 api_key 的**最终值**（env 覆盖之后）做去重比对。
+	if err := c.normalizeAPIKeys(); err != nil {
 		return err
 	}
 	return c.normalizePrompt()
@@ -644,6 +741,107 @@ func (c *Config) normalizeAlerting() error {
 // custom/append 模式下 file 非空但不可读 → 报错（fail fast），file 空 → 用内置默认
 // （两模式共用同一加载路径，PromptText 均非空）。
 // passthrough 模式不加载文本（透传客户端原始 system，文本在降级时用 prompt.Degraded）。
+// apiKeyGroupRe 分组名的合法字符集：小写字母/数字开头，其后可含小写字母、数字、下划线、
+// 连字符，总长 ≤32。
+//
+// 为什么要卡大小写与空白：组名要靠"与账号 auth 文件里的 groups **精确相等**"才生效
+// （auth.MatchesGroups 不做大小写折叠）。配置侧宽松的话，一个 "Internal" 会安静地
+// 匹配不到任何标了 "internal" 的账号 —— 表现为"配了分组却一把号都拿不到"，而配置
+// 本身看起来完全正常。故在此 fail-fast，把错误挡在启动期。
+var apiKeyGroupRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// normalizeAPIKeys 归一并校验 api_keys 段（分组密钥表）。
+//
+// fail-fast 三则（风格同 admin.enabled + 空 api_key：开了功能就必须给齐参数）：
+//  1. key 为空 → 报错。空密钥等于"任何空 Bearer 都能过"，是纯提权而非笔误容错。
+//  2. 组名不合规（见 apiKeyGroupRe）→ 报错（理由见该变量注释）。
+//  3. 密钥指纹重复（**含与主 api_key 重复**）→ 报错。匹配是遍历后取最后一个命中，
+//     重复条目的 groups 绑定会被静默忽略 —— 配了不生效，比配错更难发现。
+//
+// groups 归一：去首尾空白、丢弃空串、按首次出现顺序去重；整段为空切片 = 不限分组
+// （合法语义，不是错误）。空数组与"省略 groups 键"等价。
+func (c *Config) normalizeAPIKeys() error {
+	if len(c.APIKeys) == 0 {
+		return nil
+	}
+	fpSeen := make(map[string]string, len(c.APIKeys)+1) // 指纹 → 人类可读的条目描述
+	if k := strings.TrimSpace(c.APIKey); k != "" {
+		fpSeen[apiKeyFP(k)] = "api_key（主密钥）"
+	}
+	for i := range c.APIKeys {
+		e := &c.APIKeys[i]
+		e.Key = strings.TrimSpace(e.Key)
+		if e.Key == "" {
+			return fmt.Errorf("api_keys[%d].key 为空：空密钥等于放行任何空 Bearer，请填写密钥或删除该条目", i)
+		}
+		e.Name = strings.TrimSpace(e.Name)
+		label := fmt.Sprintf("api_keys[%d]", i)
+		if e.Name != "" {
+			label += "（" + e.Name + "）"
+		}
+		fp := apiKeyFP(e.Key)
+		if prev, dup := fpSeen[fp]; dup {
+			return fmt.Errorf("%s 与 %s 的密钥相同（指纹 %s）：重复密钥会让后者的 groups 绑定被静默忽略",
+				label, prev, fp)
+		}
+		fpSeen[fp] = label
+
+		if len(e.Groups) == 0 {
+			e.Groups = nil
+			continue
+		}
+		norm := make([]string, 0, len(e.Groups))
+		gSeen := make(map[string]bool, len(e.Groups))
+		for _, g := range e.Groups {
+			g = strings.TrimSpace(g)
+			if g == "" {
+				continue
+			}
+			if !apiKeyGroupRe.MatchString(g) {
+				return fmt.Errorf("%s.groups 含非法组名 %q：须匹配 %s（组名要与账号文件的 groups 精确相等才生效，不接受大写与空白）",
+					label, g, apiKeyGroupRe.String())
+			}
+			if gSeen[g] {
+				continue
+			}
+			gSeen[g] = true
+			norm = append(norm, g)
+		}
+		if len(norm) == 0 {
+			norm = nil
+		}
+		e.Groups = norm
+	}
+	return nil
+}
+
+// apiKeyFP 密钥指纹（sha256 前 16 位 hex）。与 nginx 侧的 sync-nginx-key.sh、
+// internal/server 的审计指纹同口径，仅用于去重与日志溯源，**不落明文**。
+func apiKeyFP(k string) string {
+	sum := sha256.Sum256([]byte(k))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// buildAuthKeys 把配置展开成 handler 的鉴权密钥表。
+//
+// 主密钥（cfg.APIKey）排第一且 Groups 为空 = 不限分组，保持"主密钥 = 全权"的既有
+// 语义：既有客户端拿的是同一把 key，行为与改动前逐字一致。
+// 分组密钥随后追加，各自携带自己的可见分组。
+//
+// 两者都为空 → 返回 nil，handler 视作"不鉴权部署"（现状语义）。
+func buildAuthKeys(cfg *Config) []server.AuthKey {
+	// 刻意用 nil 零值切片而非 make(...,0,...)：全空时返回 nil（"无非配置"的干净语义），
+	// 与 handler 侧 len()>0 的判断等价，但避免出现空切片与非 nil 的差异。
+	var out []server.AuthKey
+	if k := strings.TrimSpace(cfg.APIKey); k != "" {
+		out = append(out, server.AuthKey{Key: k, Name: "主密钥"})
+	}
+	for _, e := range cfg.APIKeys {
+		out = append(out, server.AuthKey{Key: e.Key, Name: e.Name, Groups: e.Groups})
+	}
+	return out
+}
+
 func (c *Config) normalizePrompt() error {
 	switch m := strings.ToLower(strings.TrimSpace(c.Prompt.Mode)); m {
 	case "", "passthrough":
