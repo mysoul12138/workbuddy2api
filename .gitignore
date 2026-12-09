@@ -52,3 +52,8 @@ docs/
 # 设计/计划文档（但 README.md 必须进版本库）
 *.md
 !README.md
+
+# 本地改动前的备份（*.bak-20261209 这类），不进仓库
+*.bak-*
+/workbuddy2api-mac
+/workbuddy2api-linux
