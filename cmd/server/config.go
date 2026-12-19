@@ -248,6 +248,15 @@ type Config struct {
 		GCInterval string `json:"gc_interval"` // 会话 GC 周期，默认 "5m"
 	} `json:"session_sticky"`
 
+	// Presence 官方 WorkBuddy.app 5.13.2 SessionPresenceService：
+	//   - POST /v2/plugin/auth/sessions/report（按 uid 派生独立设备 UUID，每账号+设备幂等上报一次）
+	//   - POST /v2/plugin/auth/sessions/heartbeat（按服务端 next_heartbeat_seconds ≈ 3600s 周期心跳）
+	// 默认开启（Enabled=true）；显式 "enabled": false 可回退旧行为（不发心跳）。
+	Presence struct {
+		Enabled    bool   `json:"enabled"`     // 默认 true
+		MarkerFile string `json:"marker_file"` // 已上报账本路径；空 = state.json 同目录 presence.json
+	} `json:"presence"`
+
 	// 解析后
 	SoftRateDur         time.Duration `json:"-"`
 	SoftRateMaxDur      time.Duration `json:"-"`
@@ -315,6 +324,7 @@ func Default() *Config {
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
+	c.Presence.Enabled = true
 	// Metrics.Enabled / Admin.Enabled 缺省 false（零值）：管理面与指标面都不默认暴露，
 	// 老 config 不含这两个键时行为逐字不变。这里显式写出以明示默认值意图。
 	c.Metrics.Enabled = false
@@ -505,6 +515,14 @@ func applyEnv(c *Config) {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Alerting.SendResolve = b
 		}
+	}
+	if v := os.Getenv("WB2A_PRESENCE_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Presence.Enabled = b
+		}
+	}
+	if v := os.Getenv("WB2A_PRESENCE_MARKER_FILE"); v != "" {
+		c.Presence.MarkerFile = v
 	}
 }
 

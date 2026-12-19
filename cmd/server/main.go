@@ -16,6 +16,7 @@ import (
 	"workbuddy2api/internal/alert"
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/pool"
+	"workbuddy2api/internal/presence"
 	"workbuddy2api/internal/redisstore"
 	"workbuddy2api/internal/scheduler"
 	"workbuddy2api/internal/server"
@@ -108,6 +109,17 @@ func checkinJSONPath(stateFile string) string {
 		return ""
 	}
 	return filepath.Join(filepath.Dir(stateFile), "checkin.json")
+}
+
+// presenceJSONPath 由 state.json 路径推导 presence.json 路径（记录已完成 sessions/report 的账号指纹）。
+func presenceJSONPath(override, stateFile string) string {
+	if override != "" {
+		return override
+	}
+	if stateFile == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(stateFile), "presence.json")
 }
 
 func main() {
@@ -359,6 +371,7 @@ func main() {
 			cfg.Budget.DailyCreditLimit)
 	}
 
+	var presSvc *presence.Service
 	h := server.NewHandler(server.Config{
 		Pool:         p,
 		Upstream:     up,
@@ -397,11 +410,33 @@ func main() {
 		// 含 jitter 派生）。*scheduler.Scheduler 同时实现 CheckinScheduleProvider。
 		CheckinHistory:  checkinStore,
 		CheckinSchedule: sch,
+		// 会话在线心跳只读快照（/status 的 presence 段）；nil 时不写该键。
+		PresenceFn: func() any {
+			if presSvc == nil {
+				return nil
+			}
+			return presSvc.Snapshot()
+		},
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go sch.Run(ctx)
+
+	// 会话在线心跳（对齐官方 WorkBuddy.app 5.13.2 SessionPresenceService）：
+	// 启动后 5s 起错峰发 sessions/report（幂等一次）+ sessions/heartbeat（~3600s）。
+	if cfg.Presence.Enabled {
+		markerPath := presenceJSONPath(cfg.Presence.MarkerFile, cfg.StateFile)
+		presSvc = presence.New(presence.Config{
+			Pool:       p,
+			Upstream:   up,
+			MarkerFile: markerPath,
+		})
+		go presSvc.Run(ctx)
+		log.Printf("会话在线心跳已启用（marker=%s，按 uid 派生独立设备 UUID）", markerPath)
+	} else {
+		log.Printf("会话在线心跳已禁用（presence.enabled=false）")
+	}
 
 	// 可用性阈值告警（config alerting.enabled，默认关闭）：独立 ticker 评估只读健康
 	// 快照，越界时 POST 到运维自备的 webhook。与请求路径完全隔离，且从不调用上游。

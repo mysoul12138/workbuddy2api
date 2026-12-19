@@ -15,15 +15,13 @@ import (
 const (
 	// defaultClientVersion 出站 WorkBuddy 客户端版本段（UA 的 `WorkBuddy/<ver>` 与
 	// 白名单头组的 X-IDE-Version）。取官方 WorkBuddy Desktop 分发包版本：
-	// 2026-12-09 从本机安装的 WorkBuddy.app（CFBundleShortVersionString）读到
-	// **5.12.3**；此前内置的 5.5.4 已落后 7 个小版本，一个长期停在旧版本的客户端
-	// 本身就是可识别特征。config upstream.client_version 可覆盖（空 = 内置默认）。
-	defaultClientVersion = "5.12.3"
+	// 2026-12-19 从本机安装的 WorkBuddy.app（CFBundleShortVersionString）读到
+	// **5.13.2**；此前内置的 5.12.3 已落后小版本。config upstream.client_version 可覆盖（空 = 内置默认）。
+	defaultClientVersion = "5.13.2"
 	// defaultCliVersion 出站 UA 中 `CLI/<ver>` 段版本。对齐官方内置 CLI
-	// （step1 §1.4：cli/package.json publishConfig.customPackage version = 2.137.1
-	// → resolveBundledCliUserAgent() 返回 CLI/2.137.1）。config upstream.cli_version
-	// 可覆盖（空 = 内置默认）。
-	defaultCliVersion = "2.137.1"
+	// （2026-12-19 从本机 WorkBuddy.app 5.13.2 的 app.asar.unpacked/cli/package.json 读到
+	// **2.185.0**）。config upstream.cli_version 可覆盖（空 = 内置默认）。
+	defaultCliVersion = "2.185.0"
 
 	originRefererCN     = "https://www.codebuddy.cn"
 	originRefererGlobal = "https://www.workbuddy.ai"
@@ -99,8 +97,8 @@ func (c *Client) billingUA() string {
 // resolveDeviceToken 解析本次请求的 X-Device-Token 取值。
 // 优先级：auth.Auth.DeviceToken（每号）> Client.DeviceToken（config 全局）> 文件兜底。
 // 三者皆空/读失败则返回空串（调用方不注入该头，优雅降级）。
-// 为什么不放进 CommonHeaders：鉴权/刷新类头（refresh / FetchModels）给设备 token
-// 无意义且可能被上游风控误判为异常客户端；只在 chat/billing 业务请求注入。
+// 官方 WorkBuddy.app 5.13.2 在 /billing/meter/(daily-checkin|checkin-activity-status)、
+// /auth/token/refresh 与 /auth/token 上注入 X-Device-Token（见 main/device-token.js）。
 func (c *Client) resolveDeviceToken(a *auth.Auth) string {
 	if a != nil && a.DeviceToken != "" {
 		return a.DeviceToken
@@ -480,13 +478,47 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	c.injectDeviceToken(req, a)
 }
 
+// injectTraceHeaders 注入与官方 WorkBuddy.app 5.13.2 applyTraceHeaders 一致的 W3C/B3 链路头。
+// traceID 为空或非 16/32 位 hex 时新生成一个 32 hex 随机 ID（经 session.NewMessageID）。
+func injectTraceHeaders(req *http.Request, traceID string) {
+	spanBase := session.NewMessageID()
+	b3Trace := traceID
+	if !validTraceID(b3Trace) {
+		b3Trace = session.NewMessageID()
+	}
+	spanID := spanBase[:16]
+	parentID := spanBase[16:]
+	req.Header.Set("X-Trace-ID", b3Trace)
+	req.Header.Set("X-B3-TraceId", b3Trace)
+	req.Header.Set("X-B3-SpanId", spanID)
+	req.Header.Set("X-B3-ParentSpanId", parentID)
+	req.Header.Set("X-B3-Sampled", "1")
+	req.Header.Set("traceparent", "00-"+b3Trace+"-"+spanID+"-01")
+	req.Header.Set("b3", b3Trace+"-"+spanID+"-1-"+parentID)
+}
+
 // RefreshHeaders refresh 端点专属头（X-Refresh-Token 只允许出现在这里）。
+// 对齐 WorkBuddy.app 5.13.2 refreshSession：
+//   - X-Refresh-Token / X-Auth-Refresh-Source: plugin
+//   - X-Domain（非空时注入；global 固定 workbuddy.ai）
+//   - X-Enterprise-Id（企业号注入）
+//   - W3C/B3 traceparent 头族（t.traceSpan.requestHeaders）
+//   - X-Device-Token（仅当配置/每号/文件实际拿到真 token；绝不伪造错误头）
 func (c *Client) RefreshHeaders(req *http.Request, a *auth.Auth) {
 	c.CommonHeaders(req, a)
 	req.Header.Set("X-Refresh-Token", a.RefreshToken)
-	if a.EnterpriseID != "" {
+	if a != nil && a.IsGlobal() {
+		req.Header.Set("X-Domain", "www.workbuddy.ai")
+	} else if a != nil {
+		if d := a.DomainValue(); d != "" {
+			req.Header.Set("X-Domain", d)
+		}
+	}
+	if a != nil && a.EnterpriseID != "" {
 		req.Header.Set("X-Enterprise-Id", a.EnterpriseID)
 	}
 	// X-Auth-Refresh-Source 对齐官方客户端 refresh 渠道标识 "plugin"（D3）。
 	req.Header.Set("X-Auth-Refresh-Source", "plugin")
+	injectTraceHeaders(req, "")
+	c.injectDeviceToken(req, a)
 }

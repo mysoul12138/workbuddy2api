@@ -127,6 +127,9 @@ type Config struct {
 	// busy=true 表示已有一次签到正在跑（scheduler.ErrBusy：手动入口与定时撞车），
 	// 调用方应回 429 提示稍后再试。nil = 未接线（如测试），端点回 501。
 	CheckinFn func() (report CheckinReport, busy bool, err error)
+
+	// PresenceFn 返回会话在线心跳只读快照（/status 的 presence 段）；nil 或返回 nil 时省略。
+	PresenceFn func() any
 }
 
 // CheckinResult 单账号签到结果（POST /v1/checkin 返回体的 results 元素）。
@@ -448,6 +451,12 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	// 未接线时不写该键（而非写 null）：老部署与测试的响应体形状保持不变。
 	if tl := h.taskLedgerStatus(); tl != nil {
 		body["task_ledger"] = tl
+	}
+	// presence 官方会话在线心跳快照（未启用时不写该键）。
+	if h.cfg.PresenceFn != nil {
+		if ps := h.cfg.PresenceFn(); ps != nil {
+			body["presence"] = ps
+		}
 	}
 	writeJSON(w, http.StatusOK, body)
 }

@@ -57,3 +57,8 @@ docs/
 *.bak-*
 /workbuddy2api-mac
 /workbuddy2api-linux
+
+# 网页登录器（一号一身份）：venv 里是 playwright，accounts/ 里是含会话 cookie 的 jar，
+# 两者都不能进仓库（jar 等同密码）。
+.venv-login/
+accounts/

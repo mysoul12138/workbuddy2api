@@ -1019,7 +1019,8 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 	url := c.chatBase(a) + "/v2/plugin/auth/token/refresh"
 	ctx, cancel := context.WithTimeout(context.Background(), refreshIOTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	// 对齐 WorkBuddy.app 5.13.2：POST body 发送空 JSON 对象 "{}" 而非 nil 空体。
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader("{}"))
 	if err != nil {
 		return err
 	}

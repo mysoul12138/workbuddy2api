@@ -1064,6 +1064,13 @@ func (s *Scheduler) runKeepalive(trigger string, only ...string) {
 		if err := a.SaveAtomic(); err != nil {
 			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
 		}
+		// 对齐官方 WorkBuddy.app 5.13.2 refreshSession：刷新成功后拉取一次 /v2/plugin/accounts 快照。
+		// 只读观测，失败仅记日志，绝不影响刷新成功状态与 RT 写回。
+		if accts, err := s.cfg.Upstream.FetchAccounts(context.Background(), a); err != nil {
+			log.Printf("keepalive %s accounts snapshot: %v", logfmt.Label(st.UID, st.Nickname), err)
+		} else {
+			log.Printf("keepalive %s accounts snapshot ok (count=%d)", logfmt.Label(st.UID, st.Nickname), len(accts))
+		}
 	}
 	s.recordRun(taskKeepalive, trigger, started, t)
 }
